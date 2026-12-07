@@ -136,6 +136,15 @@ pub struct RawBiliEvent {
     /// Fan medal level
     #[serde(skip_serializing_if = "Option::is_none")]
     pub medal_level: Option<u32>,
+    /// Room ID that owns the worn fan medal (used to distinguish current-room vs external medals)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub medal_room_id: Option<u64>,
+    /// Whether the sender is a room moderator/admin (`DANMU_MSG info[2][2] == 1`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_admin: Option<bool>,
+    /// Cumulative room total likes (`LIKE_INFO_V3_UPDATE data.click_count`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_like_count: Option<u64>,
     /// Text content / message
     pub content: String,
     /// Danmaku type (`0` = text, `1` = big sticker emote)

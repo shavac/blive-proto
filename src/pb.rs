@@ -17,6 +17,7 @@ pub struct PbExtractedUser {
     pub face: Option<String>,
     pub medal_name: Option<String>,
     pub medal_level: Option<u32>,
+    pub medal_room_id: Option<u64>,
     pub guard_level: Option<u8>,
 }
 
@@ -81,6 +82,7 @@ pub fn extract_event_user_info(info: &EventUserInfo) -> PbExtractedUser {
         face,
         medal_name,
         medal_level,
+        medal_room_id: None,
         guard_level,
     }
 }

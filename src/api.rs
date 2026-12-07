@@ -9,7 +9,8 @@ use crate::commands::{
     extract_cookie_value, parse_active_super_chats_json, parse_buvid3_spi_json,
     parse_following_feed_list_response, parse_following_live_response, parse_get_info_by_room_json,
     parse_master_info_uname, parse_my_room_response, parse_qr_generate_response,
-    parse_room_get_info_json, parse_room_init_json, parse_set_cookie_buvid3,
+    parse_room_get_info_json, parse_room_init_json, parse_room_like_total_json,
+    parse_set_cookie_buvid3,
 };
 use crate::models::{
     AuthState, QrCodeInfo, RawBiliEvent, RoomInfoSnapshot, RoomQuickItem, now_unix_ms,
@@ -420,6 +421,17 @@ impl BiliApiClient {
         }
 
         String::new()
+    }
+
+    /// Fetch cumulative room total likes via `xlive/web-room/v1/index/getInfoByRoom`.
+    pub async fn fetch_room_like_total(&self, room_id: u64, cookie: Option<&str>) -> Option<u64> {
+        let req = self
+            .live_get(GET_INFO_BY_ROOM_URL, cookie)
+            .query(&[("room_id", room_id.to_string())])
+            .timeout(Duration::from_secs(3));
+        let resp = req.send().await.ok()?;
+        let json = resp.json::<Value>().await.ok()?;
+        parse_room_like_total_json(&json)
     }
 
     /// Fetch currently active SuperChats via `av/v1/SuperChat/getMessageList`.

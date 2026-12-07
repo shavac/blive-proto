@@ -206,16 +206,23 @@ fn extract_danmu_face(info: &[Value]) -> Option<String> {
     None
 }
 
-fn extract_medal_from_obj(obj: &Value) -> (Option<String>, Option<u32>) {
+fn extract_medal_from_obj(obj: &Value) -> (Option<String>, Option<u32>, Option<u64>) {
     if obj.is_null() {
-        return (None, None);
+        return (None, None, None);
     }
+    let medal_room = obj
+        .get("anchor_roomid")
+        .or_else(|| obj.get("room_id"))
+        .or_else(|| obj.get("medal_room_id"))
+        .and_then(value_as_u64)
+        .filter(|&id| id > 0);
     if let Ok(medal) = serde_json::from_value::<crate::pb::EventUserMedal>(obj.clone()) {
         let name = medal.name.trim();
         if !name.is_empty() {
             return (
                 Some(name.to_string()),
                 (medal.level > 0).then_some(medal.level),
+                medal_room,
             );
         }
     }
@@ -230,9 +237,9 @@ fn extract_medal_from_obj(obj: &Value) -> (Option<String>, Option<u32>) {
         .filter(|&l| l > 0)
         .map(|l| l as u32);
     if name.is_some() {
-        (name, level)
+        (name, level, medal_room)
     } else {
-        (None, None)
+        (None, None, None)
     }
 }
 
@@ -255,12 +262,17 @@ fn extract_uinfo_fields(uinfo: &Value) -> PbExtractedUser {
             .and_then(non_empty_str)
             .map(|u| normalize_bili_url(&u));
     }
-    if user.medal_name.is_none()
+    if (user.medal_name.is_none() || user.medal_room_id.is_none())
         && let Some(m) = uinfo.get("medal").or_else(|| uinfo.get("fans_medal"))
     {
-        let (mn, ml) = extract_medal_from_obj(m);
-        user.medal_name = mn;
-        user.medal_level = ml;
+        let (mn, ml, mr) = extract_medal_from_obj(m);
+        if user.medal_name.is_none() {
+            user.medal_name = mn;
+            user.medal_level = ml;
+        }
+        if user.medal_room_id.is_none() {
+            user.medal_room_id = mr;
+        }
     }
     user
 }
@@ -282,6 +294,9 @@ fn apply_extracted_user(ev: &mut RawBiliEvent, user: PbExtractedUser) {
     if ev.medal_name.is_none() && user.medal_name.is_some() {
         ev.medal_name = user.medal_name;
         ev.medal_level = user.medal_level;
+    }
+    if ev.medal_room_id.is_none() && user.medal_room_id.is_some() {
+        ev.medal_room_id = user.medal_room_id;
     }
     if ev.guard_level.is_none() {
         ev.guard_level = user.guard_level;
@@ -309,9 +324,10 @@ pub fn populate_user_from_data(data: &Value, ev: &mut RawBiliEvent) {
         .and_then(non_empty_str)
         .map(|u| normalize_bili_url(&u));
     if let Some(m) = data.get("medal_info") {
-        let (mn, ml) = extract_medal_from_obj(m);
+        let (mn, ml, mr) = extract_medal_from_obj(m);
         ev.medal_name = mn;
         ev.medal_level = ml;
+        ev.medal_room_id = mr;
     }
     if let Some(uinfo) = data.get("sender_uinfo").or_else(|| data.get("uinfo")) {
         apply_extracted_user(ev, extract_uinfo_fields(uinfo));
@@ -455,9 +471,10 @@ fn parse_user_toast_data(data: &Value, ev: &mut RawBiliEvent) -> bool {
         .and_then(non_empty_str)
         .map(|u| normalize_bili_url(&u));
     if let Some(m) = d.get("medal_info").or_else(|| data.get("medal_info")) {
-        let (mn, ml) = extract_medal_from_obj(m);
+        let (mn, ml, mr) = extract_medal_from_obj(m);
         ev.medal_name = mn;
         ev.medal_level = ml;
+        ev.medal_room_id = mr;
     }
     if let Some(uinfo) = d
         .get("sender_uinfo")
@@ -678,6 +695,7 @@ fn parse_send_gift_v2_events(
             face: base_user.face.clone(),
             medal_name: base_user.medal_name.clone(),
             medal_level: base_user.medal_level,
+            medal_room_id: base_user.medal_room_id,
             guard_level: base_user.guard_level,
             content: format!("{} x{}", gift_name, num),
             price,
@@ -752,9 +770,10 @@ fn populate_superchat_user_and_medal(item: &Value, ev: &mut RawBiliEvent) {
             .map(|f| normalize_bili_url(&f));
     }
     if let Some(m) = item.get("medal_info") {
-        let (mn, ml) = extract_medal_from_obj(m);
+        let (mn, ml, mr) = extract_medal_from_obj(m);
         ev.medal_name = mn;
         ev.medal_level = ml;
+        ev.medal_room_id = mr;
     }
 }
 
@@ -926,6 +945,9 @@ fn parse_single_bili_cmd_json(
                     .to_string();
                 if let Some(user_arr) = info.get(2).and_then(|v| v.as_array()) {
                     ev.uid = user_arr.first().and_then(value_as_u64).unwrap_or(0);
+                    if user_arr.get(2).and_then(value_as_u64) == Some(1) {
+                        ev.is_admin = Some(true);
+                    }
                 }
                 if ev.uid == 0
                     && let Some(uid) = info
@@ -944,9 +966,11 @@ fn parse_single_bili_cmd_json(
                 {
                     let level = medal_arr.first().and_then(value_as_u64).map(|l| l as u32);
                     let name = medal_arr.get(1).and_then(non_empty_str);
+                    let medal_room = medal_arr.get(3).and_then(value_as_u64).filter(|&id| id > 0);
                     if name.is_some() {
                         ev.medal_name = name;
                         ev.medal_level = level;
+                        ev.medal_room_id = medal_room;
                     }
                 }
                 ev.face = extract_danmu_face(info);
@@ -1050,9 +1074,10 @@ fn parse_single_bili_cmd_json(
                 .unwrap_or_default();
             ev.msg_type = u32::try_from(msg_type).ok();
             if let Some(m) = data.get("fans_medal") {
-                let (mn, ml) = extract_medal_from_obj(m);
+                let (mn, ml, mr) = extract_medal_from_obj(m);
                 ev.medal_name = mn;
                 ev.medal_level = ml;
+                ev.medal_room_id = mr;
             }
             if let Some(uinfo) = data.get("uinfo") {
                 apply_extracted_user(&mut ev, extract_uinfo_fields(uinfo));
@@ -1146,18 +1171,38 @@ fn parse_single_bili_cmd_json(
                 .and_then(non_empty_str)
                 .unwrap_or_else(|| "为主播点赞了".to_string());
             if let Some(m) = data.get("fans_medal") {
-                let (mn, ml) = extract_medal_from_obj(m);
+                let (mn, ml, mr) = extract_medal_from_obj(m);
                 ev.medal_name = mn;
                 ev.medal_level = ml;
+                ev.medal_room_id = mr;
             }
             if let Some(uinfo) = data.get("uinfo") {
                 apply_extracted_user(&mut ev, extract_uinfo_fields(uinfo));
             }
         }
+        "LIKE_INFO_V3_UPDATE" => {
+            let click_count = payload
+                .get("data")
+                .and_then(|d| d.get("click_count"))
+                .and_then(value_as_u64)?;
+            ev.kind = "like_update".to_string();
+            ev.room_like_count = Some(click_count);
+        }
         _ => return None,
     }
 
     Some(ev)
+}
+
+/// Parse cumulative room total likes from `xlive/web-room/v1/index/getInfoByRoom` JSON.
+pub fn parse_room_like_total_json(json: &Value) -> Option<u64> {
+    if json.get("code").and_then(|v| v.as_i64()) != Some(0) {
+        return None;
+    }
+    json.get("data")?
+        .get("like_info_v3")?
+        .get("total_likes")
+        .and_then(value_as_u64)
 }
 
 /// Parse `https://api.live.bilibili.com/room/v1/Room/get_info` JSON response into `RoomInfoSnapshot`.
@@ -1830,6 +1875,29 @@ pub fn normalize_current_room_guard_level(
             }),
         _ => ev.guard_level.filter(|l| (1..=3).contains(l)),
     };
+
+    // Backfill `medal_room_id` for Protobuf events (e.g. `INTERACT_WORD_V2`) when the worn medal's
+    // `ruid` matches the current room's `anchor_uid`.
+    if ev.medal_room_id.is_none()
+        && ev.medal_name.is_some()
+        && room_id > 0
+        && anchor_uid > 0
+        && base_cmd == "INTERACT_WORD_V2"
+    {
+        let decoded_root = resolve_enriched_pb(val, enriched_pb);
+        let medal_matches_anchor = decoded_root
+            .get("data")
+            .and_then(|d| d.get("pb_decoded"))
+            .and_then(|pb| {
+                pb.get("uinfo")
+                    .and_then(|u| u.get("medal"))
+                    .or_else(|| pb.get("fans_medal"))
+            })
+            .is_some_and(|m| medal_matches_current_room(m, room_id, anchor_uid));
+        if medal_matches_anchor {
+            ev.medal_room_id = Some(room_id);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2615,5 +2683,41 @@ mod tests {
             }
             other => panic!("expected BiliMessage::Danmu, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_danmu_identity_badges_and_like_update() {
+        let admin_danmu = json!({
+            "cmd": "DANMU_MSG",
+            "info": [
+                [],
+                "房管来了",
+                [20001, "房管小明", 1],
+                [15, "本房牌", "主播", 12345, 0, "", 0, 0, 0, 0, 3, 1, 777],
+                [], [], [], 3
+            ]
+        });
+        let mut norm = EventNormalizer::new(8);
+        let evs =
+            norm.process_payload_for_room("DANMU_MSG", &admin_danmu, None, 12345, 777, "主播");
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].is_admin, Some(true));
+        assert_eq!(evs[0].medal_room_id, Some(12345));
+        assert_eq!(evs[0].medal_level, Some(15));
+        assert_eq!(evs[0].guard_level, Some(3));
+
+        let like_upd = json!({
+            "cmd": "LIKE_INFO_V3_UPDATE",
+            "data": { "click_count": 9876 }
+        });
+        let ev_like = parse_bili_cmd_json("LIKE_INFO_V3_UPDATE", &like_upd, 12345, "主播").unwrap();
+        assert_eq!(ev_like.kind, "like_update");
+        assert_eq!(ev_like.room_like_count, Some(9876));
+
+        let info_by_room = json!({
+            "code": 0,
+            "data": { "like_info_v3": { "total_likes": 54321 } }
+        });
+        assert_eq!(parse_room_like_total_json(&info_by_room), Some(54321));
     }
 }
