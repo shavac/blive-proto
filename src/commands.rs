@@ -143,6 +143,46 @@ fn extract_danmu_emots(info: &[Value]) -> Option<BTreeMap<String, String>> {
     if map.is_empty() { None } else { Some(map) }
 }
 
+/// Extract the sender's username from a `DANMU_MSG` `info` array using a 3-tier fallback:
+/// 1. `info[0][15].user.base.name` (new nested struct with full unmasked nickname)
+/// 2. `info[0][15].extra` JSON string (`user.base.name`, `uname`, `sender_name`, or `user` fields)
+/// 3. `info[2][1]` (legacy field, which may be risk-control masked as "首字**")
+pub(crate) fn extract_danmu_uname(info: &[Value]) -> Option<String> {
+    if let Some(meta) = info.first().and_then(|v| v.get(15)) {
+        if let Some(name) = meta
+            .get("user")
+            .and_then(|u| u.get("base"))
+            .and_then(|b| b.get("name"))
+            .and_then(non_empty_str)
+        {
+            return Some(name);
+        }
+
+        if let Some(extra_str) = meta.get("extra").and_then(|e| e.as_str())
+            && let Ok(extra_val) = serde_json::from_str::<Value>(extra_str)
+            && let Some(name) = extra_val
+                .get("user")
+                .and_then(|u| u.get("base"))
+                .and_then(|b| b.get("name"))
+                .and_then(non_empty_str)
+                .or_else(|| extra_val.get("uname").and_then(non_empty_str))
+                .or_else(|| extra_val.get("sender_name").and_then(non_empty_str))
+                .or_else(|| {
+                    extra_val
+                        .get("user")
+                        .and_then(|u| extract_uinfo_fields(u).uname)
+                })
+        {
+            return Some(name);
+        }
+    }
+
+    info.get(2)
+        .and_then(|v| v.as_array())
+        .and_then(|user_arr| user_arr.get(1))
+        .and_then(non_empty_str)
+}
+
 fn extract_danmu_face(info: &[Value]) -> Option<String> {
     let meta = info.first()?.get(15)?;
     if let Some(face) = meta.get("user").and_then(|u| extract_uinfo_fields(u).face) {
@@ -886,8 +926,19 @@ fn parse_single_bili_cmd_json(
                     .to_string();
                 if let Some(user_arr) = info.get(2).and_then(|v| v.as_array()) {
                     ev.uid = user_arr.first().and_then(value_as_u64).unwrap_or(0);
-                    ev.uname = user_arr.get(1).and_then(non_empty_str).unwrap_or_default();
                 }
+                if ev.uid == 0
+                    && let Some(uid) = info
+                        .first()
+                        .and_then(|v| v.get(15))
+                        .and_then(|m| m.get("user"))
+                        .and_then(|u| u.get("uid"))
+                        .and_then(value_as_u64)
+                        .filter(|&u| u > 0)
+                {
+                    ev.uid = uid;
+                }
+                ev.uname = extract_danmu_uname(info).unwrap_or_default();
                 if let Some(medal_arr) = info.get(3).and_then(|v| v.as_array())
                     && medal_arr.len() >= 2
                 {
@@ -2470,5 +2521,99 @@ mod tests {
         };
         let raw = snap.to_raw_event(1_700_000_123_000);
         assert_eq!(RoomInfoSnapshot::from_raw_event(&raw, 0, ""), snap);
+    }
+
+    #[test]
+    fn test_danmu_uname_three_tier_fallback() {
+        // Tier 1: `info[0][15].user.base.name` overrides masked `info[2][1]` ("张**")
+        let tier1_payload = json!({
+            "cmd": "DANMU_MSG",
+            "info": [
+                [
+                    0, 1, 25, 16777215, 1733560000123_u64, 0, 0, "", 0, 0, 0, "", 0, "{}", "{}",
+                    {
+                        "mode": 0,
+                        "user": {
+                            "uid": 10001,
+                            "base": {
+                                "name": "张三丰完整昵称",
+                                "face": "https://i0.hdslb.com/bfs/face/demo.jpg"
+                            }
+                        },
+                        "extra": "{\"uname\":\"备用昵称\"}"
+                    }
+                ],
+                "太极拳好棒",
+                [10001, "张**", 0, 0, 0, 10000, 1, ""]
+            ]
+        });
+        let ev1 = parse_bili_cmd_json("DANMU_MSG", &tier1_payload, 12345, "主播").unwrap();
+        assert_eq!(ev1.uid, 10001);
+        assert_eq!(ev1.uname, "张三丰完整昵称");
+        assert_eq!(ev1.content, "太极拳好棒");
+        match crate::websocket::handle(tier1_payload) {
+            Some(crate::models::BiliMessage::Danmu { user, text }) => {
+                assert_eq!(user, "张三丰完整昵称");
+                assert_eq!(text, "太极拳好棒");
+            }
+            other => panic!("expected BiliMessage::Danmu, got {:?}", other),
+        }
+
+        // Tier 2: `user.base.name` missing/empty -> fall back to `info[0][15].extra` JSON
+        for extra_json in [
+            r#"{"user":{"base":{"name":"来自Extra嵌套昵称"}}}"#,
+            r#"{"uname":"来自ExtraUname"}"#,
+            r#"{"sender_name":"来自ExtraSenderName"}"#,
+        ] {
+            let expected = if extra_json.contains("嵌套") {
+                "来自Extra嵌套昵称"
+            } else if extra_json.contains("Uname") {
+                "来自ExtraUname"
+            } else {
+                "来自ExtraSenderName"
+            };
+            let tier2_payload = json!({
+                "cmd": "DANMU_MSG",
+                "info": [
+                    [
+                        0, 1, 25, 16777215, 1733560000456_u64, 0, 0, "", 0, 0, 0, "", 0, "{}", "{}",
+                        {
+                            "user": { "uid": 10002, "base": { "name": "   " } },
+                            "extra": extra_json
+                        }
+                    ],
+                    "测试extra回退",
+                    [10002, "李**"]
+                ]
+            });
+            let ev2 = parse_bili_cmd_json("DANMU_MSG", &tier2_payload, 12345, "主播").unwrap();
+            assert_eq!(ev2.uname, expected);
+            match crate::websocket::handle(tier2_payload) {
+                Some(crate::models::BiliMessage::Danmu { user, .. }) => {
+                    assert_eq!(user, expected);
+                }
+                other => panic!("expected BiliMessage::Danmu, got {:?}", other),
+            }
+        }
+
+        // Tier 3: legacy minimal payload with only `info[2][1]` -> graceful fallback
+        let tier3_payload = json!({
+            "cmd": "DANMU_MSG",
+            "info": [
+                [0, 1, 25, 16777215, 1733560000789_u64],
+                "历史精简弹幕",
+                [10003, "历史用户旧昵称"]
+            ]
+        });
+        let ev3 = parse_bili_cmd_json("DANMU_MSG", &tier3_payload, 12345, "主播").unwrap();
+        assert_eq!(ev3.uid, 10003);
+        assert_eq!(ev3.uname, "历史用户旧昵称");
+        match crate::websocket::handle(tier3_payload) {
+            Some(crate::models::BiliMessage::Danmu { user, text }) => {
+                assert_eq!(user, "历史用户旧昵称");
+                assert_eq!(text, "历史精简弹幕");
+            }
+            other => panic!("expected BiliMessage::Danmu, got {:?}", other),
+        }
     }
 }

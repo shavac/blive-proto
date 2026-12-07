@@ -471,10 +471,11 @@ pub fn handle(json: Value) -> Option<BiliMessage> {
     let data = json.get("data").unwrap_or(&json);
     match category {
         "DANMU_MSG" => Some(BiliMessage::Danmu {
-            user: json["info"][2][1]
-                .as_str()
-                .unwrap_or("<unknown>")
-                .to_string(),
+            user: json
+                .get("info")
+                .and_then(|v| v.as_array())
+                .and_then(|info| crate::commands::extract_danmu_uname(info))
+                .unwrap_or_else(|| "<unknown>".to_string()),
             text: json["info"][1].as_str().unwrap_or("").to_string(),
         }),
         "SEND_GIFT" => Some(BiliMessage::Gift {
