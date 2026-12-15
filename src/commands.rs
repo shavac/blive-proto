@@ -1728,6 +1728,23 @@ fn resolve_enriched_pb<'a>(val: &'a Value, enriched: Option<&'a Value>) -> Cow<'
     }
 }
 
+fn medal_belongs_to_other_room(medal: &Value, room_id: u64, anchor_uid: u64) -> bool {
+    let medal_room = medal
+        .get("anchor_roomid")
+        .or_else(|| medal.get("room_id"))
+        .and_then(value_as_u64)
+        .unwrap_or(0);
+    if room_id > 0 && medal_room > 0 {
+        return medal_room != room_id;
+    }
+    let medal_anchor_uid = medal
+        .get("target_id")
+        .or_else(|| medal.get("ruid"))
+        .and_then(value_as_u64)
+        .unwrap_or(0);
+    anchor_uid > 0 && medal_anchor_uid > 0 && medal_anchor_uid != anchor_uid
+}
+
 fn resolve_guard_from_obj(
     obj: &Value,
     direct_level: Option<u8>,
@@ -1736,9 +1753,21 @@ fn resolve_guard_from_obj(
     room_id: u64,
     anchor_uid: u64,
 ) -> Option<u8> {
+    if direct_level.is_some() {
+        return direct_level;
+    }
     let uinfo = uinfo_keys.iter().find_map(|k| obj.get(*k));
-    direct_level
-        .or_else(|| uinfo.and_then(uinfo_room_guard_level))
+    let worn_other_room_medal = obj
+        .get(medal_key)
+        .is_some_and(|m| medal_belongs_to_other_room(m, room_id, anchor_uid))
+        || uinfo
+            .and_then(|u| u.get("medal").or_else(|| u.get("fans_medal")))
+            .is_some_and(|m| medal_belongs_to_other_room(m, room_id, anchor_uid));
+    if worn_other_room_medal {
+        return None;
+    }
+    uinfo
+        .and_then(uinfo_room_guard_level)
         .or_else(|| {
             obj.get(medal_key)
                 .and_then(|m| medal_room_guard_level(m, room_id, anchor_uid))
@@ -1753,13 +1782,11 @@ fn danmu_current_room_guard_level(
     anchor_uid: u64,
 ) -> Option<u8> {
     if let Some(info) = val.get("info").and_then(Value::as_array) {
-        // Canonical current-room guard level in DANMU_MSG (`info[7]`: 1=总督, 2=提督, 3=舰长, 0=none)
-        if let Some(level) = info
-            .get(7)
-            .and_then(value_as_u64)
-            .and_then(valid_guard_level)
-        {
-            return Some(level);
+        // Canonical current-room guard level in DANMU_MSG (`info[7]`: 1=总督, 2=提督, 3=舰长, 0=none).
+        // When `info[7]` is explicitly present (including `0`), treat it as authoritative so a
+        // cross-room `user.guard.level` cannot leak through.
+        if let Some(raw) = info.get(7).and_then(value_as_u64) {
+            return valid_guard_level(raw);
         }
         // Fallback to `info[0][15].user.guard.level` (and nested `extra.user.guard.level`)
         if let Some(meta) = info.first().and_then(|v| v.get(15)) {
@@ -2575,6 +2602,50 @@ mod tests {
         let evs2 =
             norm.process_payload_for_room("DANMU_MSG", &same_room_guard, None, 12345, 777, "主播");
         assert_eq!(evs2[0].guard_level, Some(2));
+
+        // Explicit `info[7] == 0` must override a stale/cross-room `info[0][15].user.guard.level`
+        let other_room_uinfo_guard = json!({
+            "cmd": "DANMU_MSG",
+            "info": [
+                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {
+                    "user": { "guard": { "level": 3 } }
+                }],
+                "hi",
+                [1003, "Carol"],
+                [25, "他房牌", "他房主播", 999999, 0, "", 0, 0, 0, 0, 3, 1, 888888],
+                [], [], [], 0
+            ]
+        });
+        let evs3 = norm.process_payload_for_room(
+            "DANMU_MSG",
+            &other_room_uinfo_guard,
+            None,
+            12345,
+            777,
+            "主播",
+        );
+        assert_eq!(evs3[0].guard_level, None);
+
+        // Current-room guard wearing another room's medal still has `info[7] == 3`
+        let current_room_guard_other_medal = json!({
+            "cmd": "DANMU_MSG",
+            "info": [
+                [],
+                "hi",
+                [1004, "Dave"],
+                [25, "他房牌", "他房主播", 999999, 0, "", 0, 0, 0, 0, 0, 1, 888888],
+                [], [], [], 3
+            ]
+        });
+        let evs4 = norm.process_payload_for_room(
+            "DANMU_MSG",
+            &current_room_guard_other_medal,
+            None,
+            12345,
+            777,
+            "主播",
+        );
+        assert_eq!(evs4[0].guard_level, Some(3));
 
         let snap = RoomInfoSnapshot {
             room_id: 12345,
