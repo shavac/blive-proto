@@ -1,25 +1,28 @@
-//! Async HTTP client for Bilibili live, authentication, room metadata, and danmaku send APIs.
+//! Async HTTP client for Bilibili live, authentication, room metadata, WBI signing,
+//! gift config, and danmaku send APIs.
 
 use crate::auth::{
-    BUVID_INIT_URL, DANMAKU_MAX_CHARS, QrPollStatus, ROOM_INIT_URL, SendDanmakuError, SessionData,
-    UID_INIT_URL, form_urlencode, parse_live_user_info_response, parse_nav_response,
-    parse_qr_poll_response, parse_send_danmaku_response,
+    BUVID_INIT_URL, DANMAKU_MAX_CHARS, DANMAKU_SERVER_CONF_URL, QrPollStatus, ROOM_INIT_URL,
+    SessionData, UID_INIT_URL, USER_AGENT, WbiKeys, encode_wbi, form_urlencode,
+    parse_live_user_info_response, parse_nav_response, parse_qr_poll_response,
+    parse_send_danmaku_response, parse_wbi_keys_from_nav_json,
 };
 use crate::commands::{
     extract_cookie_value, parse_active_super_chats_json, parse_buvid3_spi_json,
-    parse_following_feed_list_response, parse_following_live_response, parse_get_info_by_room_json,
-    parse_master_info_uname, parse_my_room_response, parse_qr_generate_response,
-    parse_room_get_info_json, parse_room_init_json, parse_room_like_total_json,
-    parse_set_cookie_buvid3,
+    parse_danmu_info_json, parse_following_feed_list_response, parse_following_live_response,
+    parse_get_info_by_room_json, parse_gift_config_json, parse_master_info_uname,
+    parse_my_room_response, parse_qr_generate_response, parse_room_get_info_json,
+    parse_room_init_json, parse_room_like_total_json, parse_set_cookie_buvid3, value_as_u64,
 };
+use crate::error::{BiliError, SendDanmakuError};
 use crate::models::{
-    AuthState, QrCodeInfo, RawBiliEvent, RoomInfoSnapshot, RoomQuickItem, now_unix_ms,
+    AuthState, DanmuInfo, EventEnvelope, GiftConfigItem, QrCodeInfo, RoomContext, RoomInfoSnapshot,
+    RoomQuickItem, now_unix_ms,
 };
 use reqwest::header::{CONTENT_TYPE, COOKIE, HeaderMap, ORIGIN, REFERER, SET_COOKIE};
 use serde_json::Value;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-pub const API_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const NAV_URL: &str = UID_INIT_URL;
 pub const LIVE_USER_INFO_URL: &str =
@@ -41,8 +44,13 @@ pub const FINGER_SPI_URL: &str = "https://api.bilibili.com/x/frontend/finger/spi
 pub const BUVID_FALLBACK_URL: &str = BUVID_INIT_URL;
 pub const ACTIVE_SUPER_CHAT_URL: &str =
     "https://api.live.bilibili.com/av/v1/SuperChat/getMessageList";
+pub const GIFT_CONFIG_URL: &str =
+    "https://api.live.bilibili.com/xlive/web-room/v1/giftPanel/giftConfig";
+pub const ROOM_GIFT_LIST_URL: &str =
+    "https://api.live.bilibili.com/xlive/web-room/v1/giftPanel/roomGiftList";
 
 const LIVE_REFERER: &str = "https://live.bilibili.com/";
+const WBI_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 
 fn collect_set_cookies(headers: &HeaderMap) -> Vec<String> {
     headers
@@ -52,10 +60,12 @@ fn collect_set_cookies(headers: &HeaderMap) -> Vec<String> {
         .collect()
 }
 
-/// Async HTTP client encapsulating all Bilibili Web / Live REST endpoints and response parsers.
+/// Async HTTP client encapsulating all Bilibili Web / Live REST endpoints,
+/// connection pooling, and TTL-cached WBI signing keys.
 #[derive(Clone)]
 pub struct BiliApiClient {
     http: reqwest::Client,
+    wbi_cache: Arc<RwLock<Option<(WbiKeys, Instant)>>>,
 }
 
 impl Default for BiliApiClient {
@@ -65,14 +75,18 @@ impl Default for BiliApiClient {
 }
 
 impl BiliApiClient {
-    /// Create a client configured with the standard desktop User-Agent and a 15-second timeout.
+    /// Create a client configured with the unified desktop User-Agent and a 15-second timeout.
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
-            .user_agent(API_USER_AGENT)
+            .user_agent(USER_AGENT)
+            .https_only(true)
             .timeout(Duration::from_secs(15))
             .build()
             .expect("Failed to construct BiliApiClient HTTP client");
-        Self { http }
+        Self {
+            http,
+            wbi_cache: Arc::new(RwLock::new(None)),
+        }
     }
 
     fn live_get(&self, url: &str, cookie: Option<&str>) -> reqwest::RequestBuilder {
@@ -83,15 +97,168 @@ impl BiliApiClient {
         }
     }
 
+    fn cached_wbi_keys(&self) -> Option<WbiKeys> {
+        let guard = self.wbi_cache.read().ok()?;
+        let (keys, fetched_at) = guard.as_ref()?;
+        (fetched_at.elapsed() < WBI_CACHE_TTL).then(|| keys.clone())
+    }
+
+    fn store_wbi_keys(&self, keys: WbiKeys) {
+        if let Ok(mut guard) = self.wbi_cache.write() {
+            *guard = Some((keys, Instant::now()));
+        }
+    }
+
+    async fn fetch_nav_json(&self, cookie: Option<&str>) -> Result<Value, BiliError> {
+        let mut req = self
+            .http
+            .get(NAV_URL)
+            .header(REFERER, "https://www.bilibili.com/");
+        if let Some(c) = cookie.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header(COOKIE, c);
+        }
+        req.send()
+            .await
+            .map_err(|e| BiliError::Http {
+                context: "nav",
+                message: e.to_string(),
+            })?
+            .json::<Value>()
+            .await
+            .map_err(|e| BiliError::Json {
+                context: "nav",
+                message: e.to_string(),
+            })
+    }
+
+    /// Fetch WBI signing keys, serving from the 6-hour in-memory cache when warm.
+    pub async fn fetch_wbi_keys(&self, cookie: Option<&str>) -> Result<WbiKeys, BiliError> {
+        if let Some(cached) = self.cached_wbi_keys() {
+            return Ok(cached);
+        }
+        let json = self.fetch_nav_json(cookie).await?;
+        let keys = parse_wbi_keys_from_nav_json(&json).ok_or_else(|| BiliError::Json {
+            context: "nav wbi_img",
+            message: "missing or invalid wbi_img keys".to_string(),
+        })?;
+        self.store_wbi_keys(keys.clone());
+        Ok(keys)
+    }
+
+    /// Fetch authenticated `uid` (0 if unauthenticated) and fresh/cached [`WbiKeys`]
+    /// in at most one `/x/web-interface/nav` request.
+    pub async fn fetch_uid_and_wbi(
+        &self,
+        cookie: Option<&str>,
+    ) -> Result<(u64, WbiKeys), BiliError> {
+        let has_sess = cookie
+            .and_then(|c| extract_cookie_value(c, "SESSDATA"))
+            .is_some();
+        if !has_sess && let Some(cached) = self.cached_wbi_keys() {
+            return Ok((0, cached));
+        }
+
+        let json = self.fetch_nav_json(cookie).await?;
+        let uid = if has_sess {
+            value_as_u64(&json["data"]["mid"]).unwrap_or(0)
+        } else {
+            0
+        };
+        let keys = parse_wbi_keys_from_nav_json(&json)
+            .or_else(|| self.cached_wbi_keys())
+            .ok_or_else(|| BiliError::Json {
+                context: "nav wbi_img",
+                message: "missing or invalid wbi_img keys".to_string(),
+            })?;
+        self.store_wbi_keys(keys.clone());
+        Ok((uid, keys))
+    }
+
+    /// Fetch danmaku WebSocket token and server `host_list` using WBI-signed `getDanmuInfo`.
+    pub async fn get_danmu_info(
+        &self,
+        room_id: u64,
+        cookie: Option<&str>,
+    ) -> Result<DanmuInfo, BiliError> {
+        if room_id == 0 {
+            return Err(BiliError::InvalidInput("room_id must be > 0".to_string()));
+        }
+        let wbi_keys = self.fetch_wbi_keys(cookie).await?;
+        self.get_danmu_info_with_wbi(room_id, cookie, &wbi_keys)
+            .await
+    }
+
+    /// Fetch `getDanmuInfo` using already-resolved [`WbiKeys`].
+    pub async fn get_danmu_info_with_wbi(
+        &self,
+        room_id: u64,
+        cookie: Option<&str>,
+        wbi_keys: &WbiKeys,
+    ) -> Result<DanmuInfo, BiliError> {
+        let params = vec![
+            ("id", room_id.to_string()),
+            ("type", "0".to_string()),
+            ("web_location", "444.8".to_string()),
+        ];
+        let signed_query = encode_wbi(params, wbi_keys);
+        let url = format!("{}?{}", DANMAKU_SERVER_CONF_URL, signed_query);
+        let json: Value = self
+            .live_get(&url, cookie)
+            .send()
+            .await
+            .map_err(|e| BiliError::Http {
+                context: "getDanmuInfo",
+                message: e.to_string(),
+            })?
+            .json()
+            .await
+            .map_err(|e| BiliError::Json {
+                context: "getDanmuInfo",
+                message: e.to_string(),
+            })?;
+        parse_danmu_info_json(&json)
+    }
+
+    /// Fetch live gift configuration (global `giftConfig` when `room_id` is `None`,
+    /// or room-specific `roomGiftList` when `Some(room_id)`).
+    pub async fn fetch_gift_config(
+        &self,
+        room_id: Option<u64>,
+        cookie: Option<&str>,
+    ) -> Result<Vec<GiftConfigItem>, BiliError> {
+        let req = match room_id {
+            Some(rid) => self
+                .live_get(ROOM_GIFT_LIST_URL, cookie)
+                .query(&[("platform", "web"), ("room_id", &rid.to_string())]),
+            None => self
+                .live_get(GIFT_CONFIG_URL, cookie)
+                .query(&[("platform", "pc")]),
+        };
+        let json: Value = req
+            .send()
+            .await
+            .map_err(|e| BiliError::Http {
+                context: "giftConfig",
+                message: e.to_string(),
+            })?
+            .json()
+            .await
+            .map_err(|e| BiliError::Json {
+                context: "giftConfig",
+                message: e.to_string(),
+            })?;
+        parse_gift_config_json(&json)
+    }
+
     async fn fetch_auth_endpoint(
         &self,
         url: &str,
         referer: &str,
         cookie: &str,
-        label: &str,
+        endpoint: &'static str,
         fallback_mid: u64,
         parser: fn(&Value, u64) -> Option<AuthState>,
-    ) -> Result<AuthState, String> {
+    ) -> Result<AuthState, BiliError> {
         let resp = self
             .http
             .get(url)
@@ -99,17 +266,21 @@ impl BiliApiClient {
             .header(REFERER, referer)
             .send()
             .await
-            .map_err(|e| format!("Failed to request Bilibili {} API: {}", label, e))?;
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Failed to decode Bilibili {} JSON: {}", label, e))?;
-        parser(&json, fallback_mid).ok_or_else(|| {
-            format!(
-                "unexpected {} payload (code={})",
-                label,
-                json["code"].as_i64().unwrap_or(-1)
-            )
+            .map_err(|e| BiliError::Http {
+                context: endpoint,
+                message: e.to_string(),
+            })?;
+        let json: Value = resp.json().await.map_err(|e| BiliError::Json {
+            context: endpoint,
+            message: e.to_string(),
+        })?;
+        parser(&json, fallback_mid).ok_or_else(|| BiliError::Api {
+            endpoint,
+            code: json["code"].as_i64().unwrap_or(-1),
+            message: json["message"]
+                .as_str()
+                .unwrap_or("unexpected payload")
+                .to_string(),
         })
     }
 
@@ -177,7 +348,7 @@ impl BiliApiClient {
     }
 
     /// Validate cookies against `x/web-interface/nav`, falling back to `xlive/web-ucenter/user/get_user_info`.
-    pub async fn validate_session(&self, session: &SessionData) -> Result<AuthState, String> {
+    pub async fn validate_session(&self, session: &SessionData) -> Result<AuthState, BiliError> {
         if !session.is_valid_format() {
             return Ok(AuthState::default());
         }
@@ -185,7 +356,7 @@ impl BiliApiClient {
         let cookie = session.to_cookie_header();
         let fallback_mid = session.dede_user_id.parse().unwrap_or(0);
 
-        let nav_err = match self
+        match self
             .fetch_auth_endpoint(
                 NAV_URL,
                 "https://www.bilibili.com/",
@@ -197,44 +368,49 @@ impl BiliApiClient {
             .await
         {
             Ok(state) => return Ok(state),
-            Err(e) => e,
-        };
-
-        log::warn!(
-            "Primary Bilibili nav API unavailable ({}), falling back to live user info API",
-            nav_err
-        );
+            Err(nav_err) => {
+                log::warn!(
+                    "Primary Bilibili nav API unavailable ({}), falling back to live user info API",
+                    nav_err
+                );
+            }
+        }
 
         self.fetch_auth_endpoint(
             LIVE_USER_INFO_URL,
             LIVE_REFERER,
             &cookie,
-            "live user_info",
+            "live_user_info",
             fallback_mid,
             parse_live_user_info_response,
         )
         .await
-        .map_err(|live_err| format!("nav: {}; live_user_info: {}", nav_err, live_err))
     }
 
     /// Request a fresh QR login URL and key from `passport.bilibili.com`.
-    pub async fn generate_qr(&self) -> Result<QrCodeInfo, String> {
+    pub async fn generate_qr(&self) -> Result<QrCodeInfo, BiliError> {
         let resp: Value = self
             .http
             .get(QR_GENERATE_URL)
             .header(REFERER, "https://passport.bilibili.com/login")
             .send()
             .await
-            .map_err(|e| format!("Failed to request Bilibili QR generate API: {}", e))?
+            .map_err(|e| BiliError::Http {
+                context: "qrcode/generate",
+                message: e.to_string(),
+            })?
             .json()
             .await
-            .map_err(|e| format!("Failed to decode Bilibili QR generate JSON: {}", e))?;
+            .map_err(|e| BiliError::Json {
+                context: "qrcode/generate",
+                message: e.to_string(),
+            })?;
 
         parse_qr_generate_response(&resp)
     }
 
     /// Poll QR scan confirmation status.
-    pub async fn poll_qr(&self, qrcode_key: &str) -> Result<QrPollStatus, String> {
+    pub async fn poll_qr(&self, qrcode_key: &str) -> Result<QrPollStatus, BiliError> {
         let response = self
             .http
             .get(QR_POLL_URL)
@@ -242,13 +418,16 @@ impl BiliApiClient {
             .header(REFERER, "https://passport.bilibili.com/login")
             .send()
             .await
-            .map_err(|e| format!("Failed to request Bilibili QR poll API: {}", e))?;
+            .map_err(|e| BiliError::Http {
+                context: "qrcode/poll",
+                message: e.to_string(),
+            })?;
 
         let set_cookies = collect_set_cookies(response.headers());
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|e| format!("Failed to decode Bilibili QR poll JSON: {}", e))?;
+        let body: Value = response.json().await.map_err(|e| BiliError::Json {
+            context: "qrcode/poll",
+            message: e.to_string(),
+        })?;
 
         let data = &body["data"];
         Ok(parse_qr_poll_response(
@@ -264,7 +443,7 @@ impl BiliApiClient {
         &self,
         session: &SessionData,
         room_uname: &str,
-    ) -> Result<Option<RoomQuickItem>, String> {
+    ) -> Result<Option<RoomQuickItem>, BiliError> {
         let mid = session.dede_user_id.trim();
         if mid.is_empty() {
             return Ok(None);
@@ -276,10 +455,16 @@ impl BiliApiClient {
             .query(&[("mid", mid)])
             .send()
             .await
-            .map_err(|e| format!("Failed to query getRoomInfoOld: {}", e))?
+            .map_err(|e| BiliError::Http {
+                context: "getRoomInfoOld",
+                message: e.to_string(),
+            })?
             .json()
             .await
-            .map_err(|e| format!("Failed to parse getRoomInfoOld JSON: {}", e))?;
+            .map_err(|e| BiliError::Json {
+                context: "getRoomInfoOld",
+                message: e.to_string(),
+            })?;
 
         Ok(parse_my_room_response(&resp, room_uname))
     }
@@ -288,7 +473,7 @@ impl BiliApiClient {
     pub async fn fetch_following_live(
         &self,
         session: &SessionData,
-    ) -> Result<Vec<RoomQuickItem>, String> {
+    ) -> Result<Vec<RoomQuickItem>, BiliError> {
         let cookie = session.to_cookie_header();
 
         if let Ok(resp) = self
@@ -307,10 +492,16 @@ impl BiliApiClient {
             .query(&[("page", "1"), ("page_size", "29")])
             .send()
             .await
-            .map_err(|e| format!("Failed to query Bilibili following live list: {}", e))?
+            .map_err(|e| BiliError::Http {
+                context: "following",
+                message: e.to_string(),
+            })?
             .json()
             .await
-            .map_err(|e| format!("Failed to parse following live JSON: {}", e))?;
+            .map_err(|e| BiliError::Json {
+                context: "following",
+                message: e.to_string(),
+            })?;
 
         Ok(parse_following_live_response(&fallback_resp))
     }
@@ -349,7 +540,7 @@ impl BiliApiClient {
         &self,
         input_room_id: u64,
         cookie: Option<&str>,
-    ) -> Result<RoomInfoSnapshot, String> {
+    ) -> Result<RoomInfoSnapshot, BiliError> {
         let room_str = input_room_id.to_string();
 
         if let Ok(resp) = self
@@ -384,10 +575,16 @@ impl BiliApiClient {
             .query(&[("id", &room_str)])
             .send()
             .await
-            .map_err(|e| format!("Failed to query Bilibili room_init API: {}", e))?
+            .map_err(|e| BiliError::Http {
+                context: "room_init",
+                message: e.to_string(),
+            })?
             .json()
             .await
-            .map_err(|e| format!("Failed to decode Bilibili room_init JSON: {}", e))?;
+            .map_err(|e| BiliError::Json {
+                context: "room_init",
+                message: e.to_string(),
+            })?;
 
         parse_room_init_json(&init_json, input_room_id)
     }
@@ -437,30 +634,31 @@ impl BiliApiClient {
     /// Fetch currently active SuperChats via `av/v1/SuperChat/getMessageList`.
     pub async fn fetch_active_super_chats(
         &self,
-        room_id: u64,
-        room_uname: &str,
+        ctx: &RoomContext<'_>,
         cookie: Option<&str>,
-    ) -> Vec<RawBiliEvent> {
+    ) -> Vec<EventEnvelope> {
         let req = self
             .live_get(ACTIVE_SUPER_CHAT_URL, cookie)
-            .query(&[("room_id", room_id.to_string())])
+            .query(&[("room_id", ctx.room_id.to_string())])
             .timeout(Duration::from_secs(3));
         match req.send().await {
             Ok(resp) => match resp.json::<Value>().await {
-                Ok(json) => {
-                    parse_active_super_chats_json(&json, room_id, room_uname, now_unix_ms())
-                }
+                Ok(json) => parse_active_super_chats_json(&json, ctx, now_unix_ms()),
                 Err(e) => {
                     log::debug!(
                         "Failed to decode active SC list for room {}: {}",
-                        room_id,
+                        ctx.room_id,
                         e
                     );
                     Vec::new()
                 }
             },
             Err(e) => {
-                log::debug!("Failed to fetch active SC list for room {}: {}", room_id, e);
+                log::debug!(
+                    "Failed to fetch active SC list for room {}: {}",
+                    ctx.room_id,
+                    e
+                );
                 Vec::new()
             }
         }

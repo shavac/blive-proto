@@ -1,19 +1,23 @@
-//! Stateless Bilibili live command, room metadata, SuperChat, and cookie protocol parsers.
+//! Stateless Bilibili live command, room metadata, SuperChat, gift config, and cookie parsers,
+//! plus stateful [`EventNormalizer`].
 
+use crate::error::BiliError;
 use crate::models::{
-    QrCodeInfo, RawBiliEvent, RoomInfoSnapshot, RoomMetaUpdate, RoomQuickItem, now_unix_ms,
+    BiliEvent, BlindGiftInfo, CoinType, ComboEndEvent, DanmuEvent, DanmuInfo, DanmuServer,
+    EventEnvelope, FanMedal, GiftConfigItem, GiftEvent, GiftMedia, GuardEvent, GuardLevel,
+    InteractType, QrCodeInfo, RoomContext, RoomInfoSnapshot, RoomMetaUpdate, RoomQuickItem,
+    SuperChatEvent, UserBrief, now_unix_ms,
 };
 pub use crate::pb::normalize_bili_url;
 use crate::pb::{
     EventDm, PbExtractedUser, decode_dm, decode_interact_word, decode_send_gift,
-    enrich_raw_json_with_pb_decoded, extract_event_user_info,
+    extract_event_user_info,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use chrono::{FixedOffset, NaiveDateTime, TimeZone};
 use clru::CLruCache;
 use regex::Regex;
 use serde_json::Value;
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::OnceLock;
@@ -93,6 +97,184 @@ fn value_as_non_empty_string(v: &Value) -> Option<String> {
     })
 }
 
+fn medal_matches_room(medal: &FanMedal, ctx: &RoomContext<'_>) -> Option<bool> {
+    if ctx.room_id > 0
+        && let Some(mr) = medal.room_id
+    {
+        return Some(mr == ctx.room_id);
+    }
+    if ctx.anchor_uid > 0
+        && let Some(ruid) = medal.anchor_uid
+    {
+        return Some(ruid == ctx.anchor_uid);
+    }
+    None
+}
+
+/// Resolve current-room guard level without leaking another room's worn-medal guard.
+fn resolve_room_guard(
+    direct_room_guard: Option<GuardLevel>,
+    uinfo_room_guard: Option<GuardLevel>,
+    medal: Option<&FanMedal>,
+    ctx: &RoomContext<'_>,
+) -> Option<GuardLevel> {
+    if direct_room_guard.is_some() {
+        return direct_room_guard;
+    }
+    if let Some(m) = medal {
+        match medal_matches_room(m, ctx) {
+            Some(false) => return None,
+            Some(true) => return uinfo_room_guard.or(m.guard_level),
+            None => {}
+        }
+    }
+    uinfo_room_guard
+}
+
+/// Zero-copy JSON medal extraction (avoids cloning `serde_json::Value`).
+fn extract_medal_from_obj(obj: &Value) -> Option<FanMedal> {
+    let map = obj.as_object()?;
+    let name = map
+        .get("medal_name")
+        .or_else(|| map.get("name"))
+        .and_then(non_empty_str)?;
+    let level = map
+        .get("medal_level")
+        .or_else(|| map.get("level"))
+        .and_then(value_as_u64)
+        .and_then(|l| u32::try_from(l).ok())
+        .unwrap_or(0);
+    let room_id = map
+        .get("anchor_roomid")
+        .or_else(|| map.get("room_id"))
+        .or_else(|| map.get("medal_room_id"))
+        .and_then(value_as_u64)
+        .filter(|&id| id > 0);
+    let anchor_uid = map
+        .get("target_id")
+        .or_else(|| map.get("ruid"))
+        .and_then(value_as_u64)
+        .filter(|&id| id > 0);
+    let guard_level = map
+        .get("guard_level")
+        .and_then(value_as_u64)
+        .and_then(GuardLevel::from_u64);
+    Some(FanMedal {
+        name,
+        level,
+        room_id,
+        anchor_uid,
+        guard_level,
+    })
+}
+
+/// Zero-copy JSON `uinfo` / `sender_uinfo` extraction.
+fn extract_uinfo_fields(uinfo: &Value) -> PbExtractedUser {
+    let Some(map) = uinfo.as_object() else {
+        return PbExtractedUser::default();
+    };
+    let base = map.get("base").and_then(Value::as_object);
+    let uid = map.get("uid").and_then(value_as_u64).filter(|&u| u > 0);
+    let uname = base
+        .and_then(|b| b.get("name").or_else(|| b.get("uname")))
+        .or_else(|| map.get("uname"))
+        .or_else(|| map.get("name"))
+        .and_then(non_empty_str);
+    let face = base
+        .and_then(|b| b.get("face"))
+        .or_else(|| map.get("face"))
+        .and_then(non_empty_str)
+        .map(|u| normalize_bili_url(&u));
+    let medal = map
+        .get("medal")
+        .or_else(|| map.get("fans_medal"))
+        .or_else(|| map.get("medal_info"))
+        .and_then(extract_medal_from_obj);
+    let room_guard_level = map
+        .get("guard")
+        .and_then(|g| g.get("level"))
+        .and_then(value_as_u64)
+        .and_then(GuardLevel::from_u64);
+
+    PbExtractedUser {
+        uid,
+        uname,
+        face,
+        medal,
+        room_guard_level,
+    }
+}
+
+fn merge_extracted_user(
+    user: &mut UserBrief,
+    extracted: PbExtractedUser,
+    direct_room_guard: Option<GuardLevel>,
+    ctx: &RoomContext<'_>,
+) {
+    if user.uid == 0
+        && let Some(u) = extracted.uid
+    {
+        user.uid = u;
+    }
+    if user.uname.is_empty()
+        && let Some(name) = extracted.uname
+    {
+        user.uname = name;
+    }
+    if user.face.is_none() {
+        user.face = extracted.face;
+    }
+    if user.medal.is_none() {
+        user.medal = extracted.medal;
+    } else if let (Some(existing), Some(extra)) = (user.medal.as_mut(), extracted.medal) {
+        if existing.room_id.is_none() {
+            existing.room_id = extra.room_id;
+        }
+        if existing.anchor_uid.is_none() {
+            existing.anchor_uid = extra.anchor_uid;
+        }
+        if existing.guard_level.is_none() {
+            existing.guard_level = extra.guard_level;
+        }
+    }
+    user.guard_level = resolve_room_guard(
+        direct_room_guard.or(user.guard_level),
+        extracted.room_guard_level,
+        user.medal.as_ref(),
+        ctx,
+    );
+}
+
+fn extract_user_from_data(data: &Value, ctx: &RoomContext<'_>) -> UserBrief {
+    let mut user = UserBrief {
+        uid: data.get("uid").and_then(value_as_u64).unwrap_or(0),
+        uname: data
+            .get("uname")
+            .or_else(|| data.get("username"))
+            .and_then(non_empty_str)
+            .unwrap_or_default(),
+        face: data
+            .get("face")
+            .and_then(non_empty_str)
+            .map(|u| normalize_bili_url(&u)),
+        medal: data
+            .get("medal_info")
+            .or_else(|| data.get("fans_medal"))
+            .and_then(extract_medal_from_obj),
+        guard_level: None,
+    };
+    let direct_guard = data
+        .get("guard_level")
+        .and_then(value_as_u64)
+        .and_then(GuardLevel::from_u64);
+    if let Some(uinfo) = data.get("sender_uinfo").or_else(|| data.get("uinfo")) {
+        merge_extracted_user(&mut user, extract_uinfo_fields(uinfo), direct_guard, ctx);
+    } else {
+        user.guard_level = resolve_room_guard(direct_guard, None, user.medal.as_ref(), ctx);
+    }
+    user
+}
+
 fn extract_danmu_emoticon(info: &[Value]) -> Option<String> {
     let raw = info.first()?.get(13)?;
     if let Some(url) = raw.get("url").and_then(non_empty_str) {
@@ -124,230 +306,242 @@ fn collect_emots_from_obj(obj: &Value, map: &mut BTreeMap<String, String>) {
     }
 }
 
-fn extract_danmu_emots(info: &[Value]) -> Option<BTreeMap<String, String>> {
-    let meta = info.first()?.get(15)?;
+fn extract_danmu_emots(info: &[Value], extra_val: Option<&Value>) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-
-    if let Some(extra_str) = meta.get("extra").and_then(|e| e.as_str())
-        && let Ok(extra_val) = serde_json::from_str::<Value>(extra_str)
-        && let Some(emots) = extra_val.get("emots")
-    {
+    if let Some(emots) = extra_val.and_then(|e| e.get("emots")) {
         collect_emots_from_obj(emots, &mut map);
     }
     if map.is_empty()
-        && let Some(emots) = meta.get("emots")
+        && let Some(emots) = info
+            .first()
+            .and_then(|v| v.get(15))
+            .and_then(|m| m.get("emots"))
     {
         collect_emots_from_obj(emots, &mut map);
     }
-
-    if map.is_empty() { None } else { Some(map) }
+    map
 }
 
 /// Extract the sender's username from a `DANMU_MSG` `info` array using a 3-tier fallback:
 /// 1. `info[0][15].user.base.name` (new nested struct with full unmasked nickname)
 /// 2. `info[0][15].extra` JSON string (`user.base.name`, `uname`, `sender_name`, or `user` fields)
 /// 3. `info[2][1]` (legacy field, which may be risk-control masked as "首字**")
-pub(crate) fn extract_danmu_uname(info: &[Value]) -> Option<String> {
-    if let Some(meta) = info.first().and_then(|v| v.get(15)) {
-        if let Some(name) = meta
+pub fn extract_danmu_uname(info: &[Value]) -> Option<String> {
+    let extra_val = info
+        .first()
+        .and_then(|v| v.get(15))
+        .and_then(|m| m.get("extra"))
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    extract_danmu_uname_with_extra(info, extra_val.as_ref())
+}
+
+fn extract_danmu_uname_with_extra(info: &[Value], extra_val: Option<&Value>) -> Option<String> {
+    if let Some(meta) = info.first().and_then(|v| v.get(15))
+        && let Some(name) = meta
             .get("user")
             .and_then(|u| u.get("base"))
             .and_then(|b| b.get("name"))
             .and_then(non_empty_str)
-        {
-            return Some(name);
-        }
-
-        if let Some(extra_str) = meta.get("extra").and_then(|e| e.as_str())
-            && let Ok(extra_val) = serde_json::from_str::<Value>(extra_str)
-            && let Some(name) = extra_val
-                .get("user")
-                .and_then(|u| u.get("base"))
-                .and_then(|b| b.get("name"))
-                .and_then(non_empty_str)
-                .or_else(|| extra_val.get("uname").and_then(non_empty_str))
-                .or_else(|| extra_val.get("sender_name").and_then(non_empty_str))
-                .or_else(|| {
-                    extra_val
-                        .get("user")
-                        .and_then(|u| extract_uinfo_fields(u).uname)
-                })
-        {
-            return Some(name);
-        }
+    {
+        return Some(name);
     }
-
+    if let Some(extra) = extra_val
+        && let Some(name) = extra
+            .get("user")
+            .and_then(|u| u.get("base"))
+            .and_then(|b| b.get("name"))
+            .and_then(non_empty_str)
+            .or_else(|| extra.get("uname").and_then(non_empty_str))
+            .or_else(|| extra.get("sender_name").and_then(non_empty_str))
+            .or_else(|| {
+                extra
+                    .get("user")
+                    .and_then(|u| extract_uinfo_fields(u).uname)
+            })
+    {
+        return Some(name);
+    }
     info.get(2)
-        .and_then(|v| v.as_array())
+        .and_then(Value::as_array)
         .and_then(|user_arr| user_arr.get(1))
         .and_then(non_empty_str)
 }
 
-fn extract_danmu_face(info: &[Value]) -> Option<String> {
-    let meta = info.first()?.get(15)?;
-    if let Some(face) = meta.get("user").and_then(|u| extract_uinfo_fields(u).face) {
+fn extract_danmu_face_with_extra(info: &[Value], extra_val: Option<&Value>) -> Option<String> {
+    if let Some(face) = info
+        .first()
+        .and_then(|v| v.get(15))
+        .and_then(|m| m.get("user"))
+        .and_then(|u| extract_uinfo_fields(u).face)
+    {
         return Some(face);
     }
-
-    if let Some(extra_str) = meta.get("extra").and_then(|e| e.as_str())
-        && let Ok(extra_val) = serde_json::from_str::<Value>(extra_str)
-    {
-        if let Some(face) = extra_val
-            .get("user")
-            .and_then(|u| extract_uinfo_fields(u).face)
-        {
+    if let Some(extra) = extra_val {
+        if let Some(face) = extra.get("user").and_then(|u| extract_uinfo_fields(u).face) {
             return Some(face);
         }
-        if let Some(face) = extra_val.get("face").and_then(non_empty_str) {
+        if let Some(face) = extra.get("face").and_then(non_empty_str) {
             return Some(normalize_bili_url(&face));
         }
     }
-
     None
 }
 
-fn extract_medal_from_obj(obj: &Value) -> (Option<String>, Option<u32>, Option<u64>) {
-    if obj.is_null() {
-        return (None, None, None);
-    }
-    let medal_room = obj
-        .get("anchor_roomid")
-        .or_else(|| obj.get("room_id"))
-        .or_else(|| obj.get("medal_room_id"))
-        .and_then(value_as_u64)
-        .filter(|&id| id > 0);
-    if let Ok(medal) = serde_json::from_value::<crate::pb::EventUserMedal>(obj.clone()) {
-        let name = medal.name.trim();
-        if !name.is_empty() {
-            return (
-                Some(name.to_string()),
-                (medal.level > 0).then_some(medal.level),
-                medal_room,
-            );
-        }
-    }
-    let name = obj
-        .get("medal_name")
-        .or_else(|| obj.get("name"))
-        .and_then(non_empty_str);
-    let level = obj
-        .get("medal_level")
-        .or_else(|| obj.get("level"))
-        .and_then(value_as_u64)
-        .filter(|&l| l > 0)
-        .map(|l| l as u32);
-    if name.is_some() {
-        (name, level, medal_room)
+fn normalize_bili_ts_ms(ts: u64, fallback_ms: u64) -> u64 {
+    if ts >= 1_000_000_000_000_000_000 {
+        ts / 1_000_000
+    } else if ts >= 1_000_000_000_000_000 {
+        ts / 1_000
+    } else if ts >= 1_000_000_000_000 {
+        ts
+    } else if ts >= 1_000_000_000 {
+        ts.saturating_mul(1000)
     } else {
-        (None, None, None)
+        fallback_ms
     }
 }
 
-fn extract_uinfo_fields(uinfo: &Value) -> PbExtractedUser {
-    let mut user = serde_json::from_value::<crate::pb::EventUserInfo>(uinfo.clone())
-        .map(|info| extract_event_user_info(&info))
-        .unwrap_or_default();
-    if user.uid.is_none() {
-        user.uid = uinfo.get("uid").and_then(value_as_u64).filter(|&u| u > 0);
+fn apply_dm_pb(
+    dm_ev: &mut DanmuEvent,
+    timestamp_ms: &mut u64,
+    dm: &EventDm,
+    has_explicit_guard: bool,
+) {
+    if dm_ev.content.is_empty() && !dm.content.is_empty() {
+        dm_ev.content = dm.content.clone();
     }
-    if user.uname.is_none() {
-        user.uname = uinfo
-            .get("uname")
-            .or_else(|| uinfo.get("name"))
-            .and_then(non_empty_str);
+    if dm.ctime > 0 {
+        let ts_ms = normalize_bili_ts_ms(dm.ctime as u64, 0);
+        if ts_ms > 1_000_000_000_000 {
+            *timestamp_ms = ts_ms;
+        }
     }
-    if user.face.is_none() {
-        user.face = uinfo
-            .get("face")
+    if dm_ev.color.is_none() && dm.color > 0 {
+        dm_ev.color = Some(dm.color);
+    }
+    if dm_ev.fontsize.is_none() && dm.fontsize > 0 {
+        dm_ev.fontsize = u32::try_from(dm.fontsize).ok();
+    }
+    if let Some(reply) = dm.reply.as_ref()
+        && reply.show_reply
+    {
+        if dm_ev.reply_mid.is_none() && reply.reply_mid > 0 {
+            dm_ev.reply_mid = Some(reply.reply_mid);
+        }
+        if dm_ev.reply_uname.is_none() && !reply.reply_uname.trim().is_empty() {
+            dm_ev.reply_uname = Some(reply.reply_uname.trim().to_string());
+        }
+    }
+    if let Some(user) = dm.user.as_ref() {
+        if dm_ev.user.uid == 0 && user.uid > 0 {
+            dm_ev.user.uid = user.uid;
+        }
+        if dm_ev.user.uname.is_empty() && !user.name.trim().is_empty() {
+            dm_ev.user.uname = user.name.trim().to_string();
+        }
+        if dm_ev.user.face.is_none() && !user.face.trim().is_empty() {
+            dm_ev.user.face = Some(normalize_bili_url(&user.face));
+        }
+        if dm_ev.user.medal.is_none()
+            && let Some(medal) = user.medal.as_ref()
+            && !medal.name.trim().is_empty()
+        {
+            dm_ev.user.medal = Some(FanMedal {
+                name: medal.name.trim().to_string(),
+                level: medal.level.max(0) as u32,
+                room_id: None,
+                anchor_uid: None,
+                guard_level: None,
+            });
+        }
+        if !has_explicit_guard
+            && dm_ev.user.guard_level.is_none()
+            && let Some(g) = user.guard.as_ref()
+        {
+            dm_ev.user.guard_level = GuardLevel::from_u64(u64::from(g.level));
+        }
+    }
+    if dm_ev.emots.is_empty() && !dm.emoticons.is_empty() {
+        for (k, v) in &dm.emoticons {
+            let url = v.url.trim();
+            if !url.is_empty() {
+                dm_ev.emots.insert(k.clone(), normalize_bili_url(url));
+            }
+        }
+    }
+    if dm_ev.dm_type == 0
+        && let Ok(t) = u8::try_from(dm.dm_type)
+    {
+        dm_ev.dm_type = if dm_ev.emoticon.is_some() { 1 } else { t };
+    }
+}
+
+fn parse_blind_gift_json(obj: &Value) -> Option<BlindGiftInfo> {
+    let map = obj.as_object()?;
+    let original_gift_name = map.get("original_gift_name").and_then(non_empty_str)?;
+    Some(BlindGiftInfo {
+        config_id: map
+            .get("blind_gift_config_id")
+            .and_then(value_as_u64)
+            .unwrap_or(0),
+        original_gift_id: map
+            .get("original_gift_id")
+            .and_then(value_as_u64)
+            .unwrap_or(0),
+        original_gift_name,
+        original_gift_price: map
+            .get("original_gift_price")
+            .and_then(value_as_u64)
+            .unwrap_or(0),
+    })
+}
+
+fn parse_gift_media_json(obj: &Value) -> Option<GiftMedia> {
+    let map = obj.as_object()?;
+    let media = GiftMedia {
+        img_basic: map
+            .get("img_basic")
             .and_then(non_empty_str)
-            .map(|u| normalize_bili_url(&u));
-    }
-    if (user.medal_name.is_none() || user.medal_room_id.is_none())
-        && let Some(m) = uinfo.get("medal").or_else(|| uinfo.get("fans_medal"))
+            .map(|u| normalize_bili_url(&u)),
+        webp: map
+            .get("webp")
+            .and_then(non_empty_str)
+            .map(|u| normalize_bili_url(&u)),
+        gif: map
+            .get("gif")
+            .and_then(non_empty_str)
+            .map(|u| normalize_bili_url(&u)),
+        effect_id: map.get("effect_id").and_then(value_as_u64),
+    };
+    if media.img_basic.is_some()
+        || media.webp.is_some()
+        || media.gif.is_some()
+        || media.effect_id.is_some()
     {
-        let (mn, ml, mr) = extract_medal_from_obj(m);
-        if user.medal_name.is_none() {
-            user.medal_name = mn;
-            user.medal_level = ml;
-        }
-        if user.medal_room_id.is_none() {
-            user.medal_room_id = mr;
-        }
-    }
-    user
-}
-
-fn apply_extracted_user(ev: &mut RawBiliEvent, user: PbExtractedUser) {
-    if ev.uid == 0
-        && let Some(u) = user.uid
-    {
-        ev.uid = u;
-    }
-    if ev.uname.is_empty()
-        && let Some(name) = user.uname
-    {
-        ev.uname = name;
-    }
-    if ev.face.is_none() {
-        ev.face = user.face;
-    }
-    if ev.medal_name.is_none() && user.medal_name.is_some() {
-        ev.medal_name = user.medal_name;
-        ev.medal_level = user.medal_level;
-    }
-    if ev.medal_room_id.is_none() && user.medal_room_id.is_some() {
-        ev.medal_room_id = user.medal_room_id;
-    }
-    if ev.guard_level.is_none() {
-        ev.guard_level = user.guard_level;
+        Some(media)
+    } else {
+        None
     }
 }
 
-fn guard_level_name(level: u64) -> &'static str {
-    match level {
-        1 => "总督",
-        2 => "提督",
-        3 => "舰长",
-        _ => "大航海",
-    }
-}
-
-pub fn populate_user_from_data(data: &Value, ev: &mut RawBiliEvent) {
-    ev.uid = data.get("uid").and_then(value_as_u64).unwrap_or(0);
-    ev.uname = data
-        .get("uname")
-        .or_else(|| data.get("username"))
-        .and_then(non_empty_str)
-        .unwrap_or_default();
-    ev.face = data
-        .get("face")
-        .and_then(non_empty_str)
-        .map(|u| normalize_bili_url(&u));
-    if let Some(m) = data.get("medal_info") {
-        let (mn, ml, mr) = extract_medal_from_obj(m);
-        ev.medal_name = mn;
-        ev.medal_level = ml;
-        ev.medal_room_id = mr;
-    }
-    if let Some(uinfo) = data.get("sender_uinfo").or_else(|| data.get("uinfo")) {
-        apply_extracted_user(ev, extract_uinfo_fields(uinfo));
-    }
-}
-
-fn parse_gift_data(data: &Value, ev: &mut RawBiliEvent) -> bool {
-    populate_user_from_data(data, ev);
-
+fn parse_gift_json(data: &Value, ctx: &RoomContext<'_>) -> Option<GiftEvent> {
+    let user = extract_user_from_data(data, ctx);
     let gift_info = data.get("gift_info");
-    let Some(gift_name) = data
+    let gift_name = data
         .get("giftName")
         .or_else(|| data.get("gift_name"))
         .or_else(|| gift_info.and_then(|g| g.get("gift_name").or_else(|| g.get("giftName"))))
-        .and_then(non_empty_str)
-    else {
-        return false;
-    };
+        .and_then(non_empty_str)?;
 
-    let num = data
+    let gift_id = data
+        .get("giftId")
+        .or_else(|| data.get("gift_id"))
+        .or_else(|| gift_info.and_then(|g| g.get("gift_id")))
+        .and_then(value_as_u64)
+        .and_then(|id| u32::try_from(id).ok());
+
+    let num_u64 = data
         .get("num")
         .or_else(|| data.get("gift_num"))
         .or_else(|| data.get("combo_num"))
@@ -355,36 +549,37 @@ fn parse_gift_data(data: &Value, ev: &mut RawBiliEvent) -> bool {
         .and_then(value_as_u64)
         .unwrap_or(1)
         .max(1);
-    ev.num = Some(u32::try_from(num).unwrap_or(u32::MAX));
-    ev.content = format!("{} x{}", gift_name, num);
+    let num = u32::try_from(num_u64).unwrap_or(u32::MAX);
 
-    ev.batch_combo_id = data
+    let batch_combo_id = data
         .get("batch_combo_id")
         .or_else(|| gift_info.and_then(|g| g.get("batch_combo_id")))
         .and_then(non_empty_str);
-    ev.combo_stay_time = data
+    let combo_stay_time = data
         .get("combo_stay_time")
         .or_else(|| gift_info.and_then(|g| g.get("combo_stay_time")))
         .and_then(value_as_u64)
         .unwrap_or(0);
 
-    let coin_type = data
+    let coin_type_str = data
         .get("coin_type")
         .or_else(|| gift_info.and_then(|g| g.get("coin_type")))
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .unwrap_or("");
+    let coin_type = CoinType::from_str_lossy(coin_type_str);
+
     let unit_price = data
         .get("price")
         .or_else(|| gift_info.and_then(|g| g.get("price")))
         .and_then(value_as_u64)
         .unwrap_or(0);
-    let total_coin = data
+    let raw_total = data
         .get("total_coin")
         .and_then(value_as_u64)
         .filter(|&v| v > 0)
         .or_else(|| {
-            let computed = unit_price.saturating_mul(num);
-            if computed > 0 { Some(computed) } else { None }
+            let computed = unit_price.saturating_mul(num_u64);
+            (computed > 0).then_some(computed)
         })
         .or_else(|| {
             data.get("combo_total_coin")
@@ -392,37 +587,68 @@ fn parse_gift_data(data: &Value, ev: &mut RawBiliEvent) -> bool {
                 .filter(|&v| v > 0)
         })
         .unwrap_or(0);
-    ev.price = if coin_type.eq_ignore_ascii_case("silver") {
+    let total_coin = if coin_type == CoinType::Silver {
         0
-    } else if coin_type.eq_ignore_ascii_case("gold") || total_coin > 0 {
-        total_coin
     } else {
-        0
+        raw_total
     };
 
-    true
+    let tid = data.get("tid").and_then(non_empty_str);
+    let blind_gift = data.get("blind_gift").and_then(parse_blind_gift_json);
+    let media = gift_info.and_then(parse_gift_media_json);
+
+    Some(GiftEvent {
+        user,
+        gift_id,
+        gift_name,
+        num,
+        coin_type,
+        unit_price,
+        total_coin,
+        batch_combo_id,
+        combo_stay_time,
+        tid,
+        blind_gift,
+        media,
+    })
 }
 
-/// Convert `COMBO_SEND` / `GIFT_COMBO` into a lightweight internal `combo_end` settlement signal.
-fn parse_combo_end_data(data: &Value, ev: &mut RawBiliEvent) -> bool {
-    let combo_id = data
+fn parse_combo_end_json(data: &Value, ctx: &RoomContext<'_>) -> Option<ComboEndEvent> {
+    let batch_combo_id = data
         .get("batch_combo_id")
         .or_else(|| data.get("combo_id"))
+        .and_then(non_empty_str)?;
+    let user = extract_user_from_data(data, ctx);
+    let gift_id = data
+        .get("gift_id")
+        .or_else(|| data.get("giftId"))
+        .and_then(value_as_u64)
+        .and_then(|id| u32::try_from(id).ok());
+    let gift_name = data
+        .get("gift_name")
+        .or_else(|| data.get("giftName"))
         .and_then(non_empty_str);
-    let Some(batch_combo_id) = combo_id else {
-        return false;
-    };
-    populate_user_from_data(data, ev);
-    ev.kind = "combo_end".to_string();
-    ev.seq = 0;
-    ev.price = 0;
-    ev.num = None;
-    ev.content.clear();
-    ev.batch_combo_id = Some(batch_combo_id);
-    true
+    let combo_num = data
+        .get("combo_num")
+        .or_else(|| data.get("batch_combo_num"))
+        .and_then(value_as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let combo_total_coin = data
+        .get("combo_total_coin")
+        .and_then(value_as_u64)
+        .unwrap_or(0);
+
+    Some(ComboEndEvent {
+        user,
+        batch_combo_id,
+        gift_id,
+        gift_name,
+        combo_num,
+        combo_total_coin,
+    })
 }
 
-fn parse_user_toast_data(data: &Value, ev: &mut RawBiliEvent) -> bool {
+fn parse_user_toast_json(data: &Value, ctx: &RoomContext<'_>) -> Option<GuardEvent> {
     let inner_owned: Option<Value> =
         if data.get("guard_info").is_none() && data.get("guard_level").is_none() {
             data.get("data").and_then(|v| {
@@ -442,58 +668,61 @@ fn parse_user_toast_data(data: &Value, ev: &mut RawBiliEvent) -> bool {
     let pay_info = d.get("pay_info");
     let option = d.get("option");
 
-    let level = guard_info
+    let level_raw = guard_info
         .and_then(|g| g.get("guard_level"))
         .or_else(|| d.get("guard_level"))
         .or_else(|| pay_info.and_then(|p| p.get("guard_level")))
-        .and_then(value_as_u64)
-        .unwrap_or(0);
-    if level == 0 {
-        return false;
-    }
-    ev.guard_level = u8::try_from(level).ok();
+        .and_then(value_as_u64)?;
+    let guard_level = GuardLevel::from_u64(level_raw)?;
 
-    ev.uid = guard_info
-        .and_then(|g| g.get("uid"))
-        .or_else(|| d.get("uid"))
-        .or_else(|| data.get("uid"))
-        .and_then(value_as_u64)
-        .unwrap_or(0);
-    ev.uname = guard_info
-        .and_then(|g| g.get("username").or_else(|| g.get("uname")))
-        .or_else(|| d.get("username").or_else(|| d.get("uname")))
-        .or_else(|| data.get("username").or_else(|| data.get("uname")))
-        .and_then(non_empty_str)
-        .unwrap_or_default();
-    ev.face = d
-        .get("face")
-        .or_else(|| data.get("face"))
-        .and_then(non_empty_str)
-        .map(|u| normalize_bili_url(&u));
-    if let Some(m) = d.get("medal_info").or_else(|| data.get("medal_info")) {
-        let (mn, ml, mr) = extract_medal_from_obj(m);
-        ev.medal_name = mn;
-        ev.medal_level = ml;
-        ev.medal_room_id = mr;
-    }
+    let mut user = UserBrief {
+        uid: guard_info
+            .and_then(|g| g.get("uid"))
+            .or_else(|| d.get("uid"))
+            .or_else(|| data.get("uid"))
+            .and_then(value_as_u64)
+            .unwrap_or(0),
+        uname: guard_info
+            .and_then(|g| g.get("username").or_else(|| g.get("uname")))
+            .or_else(|| d.get("username").or_else(|| d.get("uname")))
+            .or_else(|| data.get("username").or_else(|| data.get("uname")))
+            .and_then(non_empty_str)
+            .unwrap_or_default(),
+        face: d
+            .get("face")
+            .or_else(|| data.get("face"))
+            .and_then(non_empty_str)
+            .map(|u| normalize_bili_url(&u)),
+        medal: d
+            .get("medal_info")
+            .or_else(|| data.get("medal_info"))
+            .and_then(extract_medal_from_obj),
+        guard_level: Some(guard_level),
+    };
     if let Some(uinfo) = d
         .get("sender_uinfo")
         .or_else(|| d.get("uinfo"))
         .or_else(|| data.get("sender_uinfo"))
         .or_else(|| data.get("uinfo"))
     {
-        apply_extracted_user(ev, extract_uinfo_fields(uinfo));
+        merge_extracted_user(
+            &mut user,
+            extract_uinfo_fields(uinfo),
+            Some(guard_level),
+            ctx,
+        );
     }
 
-    let num = pay_info
+    let num_u64 = pay_info
         .and_then(|p| p.get("num"))
         .or_else(|| d.get("num"))
         .or_else(|| guard_info.and_then(|g| g.get("num")))
         .and_then(value_as_u64)
         .unwrap_or(1)
         .max(1);
-    ev.num = Some(u32::try_from(num).unwrap_or(u32::MAX));
-    ev.start_time = guard_info
+    let num = u32::try_from(num_u64).unwrap_or(u32::MAX);
+
+    let start_time = guard_info
         .and_then(|g| g.get("start_time"))
         .or_else(|| pay_info.and_then(|p| p.get("start_time")))
         .or_else(|| d.get("start_time"))
@@ -501,13 +730,13 @@ fn parse_user_toast_data(data: &Value, ev: &mut RawBiliEvent) -> bool {
         .or_else(|| data.get("start_time"))
         .and_then(value_as_u64)
         .filter(|&t| t > 0);
-    ev.price = pay_info
+    let price_gold = pay_info
         .and_then(|p| p.get("price"))
         .or_else(|| d.get("price"))
         .or_else(|| guard_info.and_then(|g| g.get("price")))
         .and_then(value_as_u64)
         .unwrap_or(0);
-    ev.payflow_id = pay_info
+    let payflow_id = pay_info
         .and_then(|p| p.get("payflow_id"))
         .or_else(|| d.get("payflow_id"))
         .or_else(|| guard_info.and_then(|g| g.get("payflow_id")))
@@ -522,98 +751,30 @@ fn parse_user_toast_data(data: &Value, ev: &mut RawBiliEvent) -> bool {
         .or_else(|| pay_info.and_then(|p| p.get("toast_msg")))
         .or_else(|| data.get("toast_msg"))
         .and_then(non_empty_str);
-    ev.content = if let Some(msg) = toast_msg {
-        msg
-    } else {
-        let role_name = guard_info
-            .and_then(|g| g.get("role_name").or_else(|| g.get("gift_name")))
-            .or_else(|| d.get("role_name").or_else(|| d.get("gift_name")))
-            .or_else(|| data.get("role_name").or_else(|| data.get("gift_name")))
-            .and_then(non_empty_str)
-            .unwrap_or_else(|| guard_level_name(level).to_string());
-        if num > 1 {
-            format!("{} x{}", role_name, num)
-        } else {
-            role_name
-        }
-    };
-    true
-}
+    let role_name = guard_info
+        .and_then(|g| g.get("role_name").or_else(|| g.get("gift_name")))
+        .or_else(|| d.get("role_name").or_else(|| d.get("gift_name")))
+        .or_else(|| data.get("role_name").or_else(|| data.get("gift_name")))
+        .and_then(non_empty_str)
+        .unwrap_or_else(|| guard_level.display_name().to_string());
 
-fn normalize_bili_ts_ms(ts: u64, fallback_ms: u64) -> u64 {
-    if ts >= 1_000_000_000_000_000_000 {
-        ts / 1_000_000
-    } else if ts >= 1_000_000_000_000_000 {
-        ts / 1_000
-    } else if ts >= 1_000_000_000_000 {
-        ts
-    } else if ts >= 1_000_000_000 {
-        ts.saturating_mul(1000)
-    } else {
-        fallback_ms
-    }
-}
-
-fn apply_pb_medal(ev: &mut RawBiliEvent, name: &str, level: u32, guard_level: u32) {
-    let mn = name.trim();
-    if ev.medal_name.is_none() && !mn.is_empty() {
-        ev.medal_name = Some(mn.to_string());
-        ev.medal_level = (level > 0).then_some(level);
-    }
-    if ev.guard_level.is_none() && guard_level > 0 {
-        ev.guard_level = u8::try_from(guard_level).ok();
-    }
-}
-
-fn apply_dm_pb(ev: &mut RawBiliEvent, dm: &EventDm) {
-    if ev.content.is_empty() && !dm.content.is_empty() {
-        ev.content = dm.content.clone();
-    }
-    if dm.ctime > 0 {
-        let ts_ms = normalize_bili_ts_ms(dm.ctime as u64, 0);
-        if ts_ms > 1_000_000_000_000 {
-            ev.timestamp = ts_ms;
-        }
-    }
-    if let Some(user) = dm.user.as_ref() {
-        if ev.uid == 0 && user.uid > 0 {
-            ev.uid = user.uid;
-        }
-        if ev.uname.is_empty() && !user.name.trim().is_empty() {
-            ev.uname = user.name.trim().to_string();
-        }
-        if ev.face.is_none() && !user.face.trim().is_empty() {
-            ev.face = Some(normalize_bili_url(&user.face));
-        }
-        if let Some(medal) = user.medal.as_ref() {
-            apply_pb_medal(ev, &medal.name, medal.level.max(0) as u32, 0);
-        }
-    }
-    if ev.emots.is_none() && !dm.emoticons.is_empty() {
-        let mut map = BTreeMap::new();
-        for (k, v) in &dm.emoticons {
-            let url = v.url.trim();
-            if !url.is_empty() {
-                map.insert(k.clone(), normalize_bili_url(url));
-            }
-        }
-        if !map.is_empty() {
-            ev.emots = Some(map);
-        }
-    }
-    if ev.dm_type.is_none()
-        && let Ok(t) = u8::try_from(dm.dm_type)
-    {
-        ev.dm_type = Some(if ev.emoticon.is_some() { 1 } else { t });
-    }
+    Some(GuardEvent {
+        user,
+        guard_level,
+        num,
+        price_gold,
+        payflow_id,
+        start_time,
+        toast_msg,
+        role_name,
+    })
 }
 
 fn parse_send_gift_v2_events(
     raw_cmd: &str,
     payload: &Value,
-    room_id: u64,
-    room_uname: &str,
-) -> Vec<RawBiliEvent> {
+    ctx: &RoomContext<'_>,
+) -> Vec<EventEnvelope> {
     let Some(data) = payload.get("data") else {
         return Vec::new();
     };
@@ -622,7 +783,7 @@ fn parse_send_gift_v2_events(
     let Some(pb_b64) = data
         .get("pb")
         .or_else(|| data.get("data").and_then(|d| d.get("pb")))
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
     else {
         return Vec::new();
     };
@@ -633,21 +794,45 @@ fn parse_send_gift_v2_events(
         return Vec::new();
     };
 
-    let mut base_user = RawBiliEvent {
+    let mut base_user = UserBrief {
         uid: decoded.uid,
         uname: decoded.uname.trim().to_string(),
         face: (!decoded.face.trim().is_empty()).then(|| normalize_bili_url(&decoded.face)),
-        guard_level: (decoded.guard_level > 0)
-            .then(|| u8::try_from(decoded.guard_level).ok())
-            .flatten(),
-        ..Default::default()
+        medal: decoded.medal_info.as_ref().and_then(|m| {
+            let name = m.name.trim();
+            (!name.is_empty()).then(|| FanMedal {
+                name: name.to_string(),
+                level: m.level,
+                room_id: None,
+                anchor_uid: (m.ruid > 0).then_some(m.ruid),
+                guard_level: GuardLevel::from_u64(u64::from(m.guard_level)),
+            })
+        }),
+        guard_level: None,
     };
-    if let Some(medal) = decoded.medal_info.as_ref() {
-        apply_pb_medal(&mut base_user, &medal.name, medal.level, medal.guard_level);
-    }
+
+    let direct_guard = GuardLevel::from_u64(decoded.guard_level);
     if let Some(uinfo) = decoded.sender_uinfo.as_ref() {
-        apply_extracted_user(&mut base_user, extract_event_user_info(uinfo));
+        merge_extracted_user(
+            &mut base_user,
+            extract_event_user_info(uinfo),
+            direct_guard,
+            ctx,
+        );
+    } else {
+        base_user.guard_level =
+            resolve_room_guard(direct_guard, None, base_user.medal.as_ref(), ctx);
     }
+
+    let blind_gift = decoded.blind_gift.as_ref().and_then(|b| {
+        let name = b.original_gift_name.trim();
+        (!name.is_empty()).then(|| BlindGiftInfo {
+            config_id: b.blind_gift_config_id,
+            original_gift_id: b.original_gift_id,
+            original_gift_name: name.to_string(),
+            original_gift_price: b.original_gift_price,
+        })
+    });
 
     let outer_combo_id = data.get("batch_combo_id").and_then(non_empty_str);
     let outer_stay = data
@@ -661,13 +846,15 @@ fn parse_send_gift_v2_events(
         if gift_name.is_empty() {
             continue;
         }
-        let num = u64::from(item.num).max(1);
-        let price = if item.coin_type.eq_ignore_ascii_case("silver") {
+        let num_u64 = u64::from(item.num).max(1);
+        let num = u32::try_from(num_u64).unwrap_or(u32::MAX);
+        let coin_type = CoinType::from_str_lossy(&item.coin_type);
+        let total_coin = if coin_type == CoinType::Silver {
             0
         } else if item.total_coin > 0 {
             item.total_coin
         } else {
-            let computed = item.price.saturating_mul(num);
+            let computed = item.price.saturating_mul(num_u64);
             if computed > 0 {
                 computed
             } else {
@@ -685,42 +872,41 @@ fn parse_send_gift_v2_events(
         } else {
             outer_stay
         };
-        out.push(RawBiliEvent {
-            timestamp: normalize_bili_ts_ms(item.timestamp, now),
-            room_id,
-            room_uname: room_uname.to_string(),
-            kind: "gift".to_string(),
-            uid: base_user.uid,
-            uname: base_user.uname.clone(),
-            face: base_user.face.clone(),
-            medal_name: base_user.medal_name.clone(),
-            medal_level: base_user.medal_level,
-            medal_room_id: base_user.medal_room_id,
-            guard_level: base_user.guard_level,
-            content: format!("{} x{}", gift_name, num),
-            price,
-            num: Some(u32::try_from(num).unwrap_or(u32::MAX)),
-            batch_combo_id,
-            combo_stay_time,
+        let media = item.gift_info.as_ref().and_then(|gi| {
+            let m = GiftMedia {
+                img_basic: (!gi.img_basic.trim().is_empty())
+                    .then(|| normalize_bili_url(&gi.img_basic)),
+                webp: (!gi.webp.trim().is_empty()).then(|| normalize_bili_url(&gi.webp)),
+                gif: (!gi.gif.trim().is_empty()).then(|| normalize_bili_url(&gi.gif)),
+                effect_id: gi.effect_id,
+            };
+            (m.img_basic.is_some() || m.webp.is_some() || m.gif.is_some() || m.effect_id.is_some())
+                .then_some(m)
+        });
+
+        out.push(EventEnvelope {
+            seq: 0,
+            timestamp_ms: normalize_bili_ts_ms(item.timestamp, now),
+            room_id: ctx.room_id,
+            room_uname: ctx.room_uname.to_string(),
             raw_cmd: raw_cmd.to_string(),
-            ..Default::default()
+            event: BiliEvent::Gift(GiftEvent {
+                user: base_user.clone(),
+                gift_id: (item.gift_id > 0).then_some(item.gift_id),
+                gift_name: gift_name.to_string(),
+                num,
+                coin_type,
+                unit_price: item.price,
+                total_coin,
+                batch_combo_id,
+                combo_stay_time,
+                tid: (!item.tid.trim().is_empty()).then(|| item.tid.trim().to_string()),
+                blind_gift: blind_gift.clone(),
+                media,
+            }),
         });
     }
     out
-}
-
-const INTERACT_MSG_TYPES: &[(u64, &str, &str)] = &[
-    (1, "enter", ""),
-    (2, "follow", "关注了直播间"),
-    (3, "share", "分享了直播间"),
-    (4, "special_follow", "特别关注了直播间"),
-    (5, "mutual_follow", "互粉了直播间"),
-];
-
-fn parse_interact_msg_type(msg_type: u64) -> Option<(&'static str, &'static str)> {
-    INTERACT_MSG_TYPES
-        .iter()
-        .find_map(|&(ty, kind, text)| (ty == msg_type).then_some((kind, text)))
 }
 
 fn extract_entry_effect_copy(raw: &str) -> (Option<String>, String) {
@@ -760,61 +946,68 @@ fn is_preparing_round(payload: &Value) -> bool {
         == Some(1)
 }
 
-fn populate_superchat_user_and_medal(item: &Value, ev: &mut RawBiliEvent) {
-    ev.uid = item.get("uid").and_then(value_as_u64).unwrap_or(0);
-    if let Some(u) = item.get("user_info") {
-        ev.uname = u.get("uname").and_then(non_empty_str).unwrap_or_default();
-        ev.face = u
-            .get("face")
+fn extract_superchat_user(item: &Value, ctx: &RoomContext<'_>) -> UserBrief {
+    let mut user = UserBrief {
+        uid: item.get("uid").and_then(value_as_u64).unwrap_or(0),
+        uname: item
+            .get("user_info")
+            .and_then(|u| u.get("uname"))
             .and_then(non_empty_str)
-            .map(|f| normalize_bili_url(&f));
+            .unwrap_or_default(),
+        face: item
+            .get("user_info")
+            .and_then(|u| u.get("face"))
+            .and_then(non_empty_str)
+            .map(|f| normalize_bili_url(&f)),
+        medal: item.get("medal_info").and_then(extract_medal_from_obj),
+        guard_level: None,
+    };
+    let direct_guard = item
+        .get("user_info")
+        .and_then(|u| u.get("guard_level"))
+        .and_then(value_as_u64)
+        .and_then(GuardLevel::from_u64);
+    if let Some(uinfo) = item.get("uinfo").or_else(|| item.get("sender_uinfo")) {
+        merge_extracted_user(&mut user, extract_uinfo_fields(uinfo), direct_guard, ctx);
+    } else {
+        user.guard_level = resolve_room_guard(direct_guard, None, user.medal.as_ref(), ctx);
     }
-    if let Some(m) = item.get("medal_info") {
-        let (mn, ml, mr) = extract_medal_from_obj(m);
-        ev.medal_name = mn;
-        ev.medal_level = ml;
-        ev.medal_room_id = mr;
-    }
+    user
 }
 
-/// Convert a Bilibili command packet into zero or more canonical `RawBiliEvent`s.
+/// Convert a Bilibili command packet into zero or more strongly-typed [`EventEnvelope`]s.
 pub fn parse_bili_cmd_events(
     cmd: &str,
     payload: &Value,
-    room_id: u64,
-    room_uname: &str,
-) -> Vec<RawBiliEvent> {
-    let raw_cmd = payload.get("cmd").and_then(|c| c.as_str()).unwrap_or(cmd);
+    ctx: &RoomContext<'_>,
+) -> Vec<EventEnvelope> {
+    let raw_cmd = payload.get("cmd").and_then(Value::as_str).unwrap_or(cmd);
     let base_cmd = raw_cmd.split(':').next().unwrap_or(raw_cmd);
     if base_cmd == "SEND_GIFT_V2" {
-        return parse_send_gift_v2_events(raw_cmd, payload, room_id, room_uname);
+        return parse_send_gift_v2_events(raw_cmd, payload, ctx);
     }
-    parse_single_bili_cmd_json(cmd, payload, room_id, room_uname)
+    parse_single_bili_cmd_json(cmd, payload, ctx)
         .into_iter()
         .collect()
 }
 
-/// Convenience wrapper returning the first event produced by `parse_bili_cmd_events`.
+/// Convenience wrapper returning the first event produced by [`parse_bili_cmd_events`].
 pub fn parse_bili_cmd_json(
     cmd: &str,
     payload: &Value,
-    room_id: u64,
-    room_uname: &str,
-) -> Option<RawBiliEvent> {
-    parse_bili_cmd_events(cmd, payload, room_id, room_uname)
-        .into_iter()
-        .next()
+    ctx: &RoomContext<'_>,
+) -> Option<EventEnvelope> {
+    parse_bili_cmd_events(cmd, payload, ctx).into_iter().next()
 }
 
 fn parse_single_bili_cmd_json(
     cmd: &str,
     payload: &Value,
-    room_id: u64,
-    room_uname: &str,
-) -> Option<RawBiliEvent> {
+    ctx: &RoomContext<'_>,
+) -> Option<EventEnvelope> {
     let raw_cmd = payload
         .get("cmd")
-        .and_then(|c| c.as_str())
+        .and_then(Value::as_str)
         .unwrap_or(cmd)
         .trim()
         .to_string();
@@ -823,380 +1016,511 @@ fn parse_single_bili_cmd_json(
     }
     let base_cmd = raw_cmd.split(':').next().unwrap_or(&raw_cmd);
     let now = now_unix_ms();
+    let mut timestamp_ms = now;
 
-    let mut ev = RawBiliEvent {
-        timestamp: now,
-        room_id,
-        room_uname: room_uname.to_string(),
-        raw_cmd: raw_cmd.clone(),
-        ..Default::default()
-    };
-
-    match base_cmd {
-        "LIVE" => {
-            ev.kind = "live".to_string();
-            ev.content = "直播开始".to_string();
-            ev.start_time = Some(extract_live_start_time(payload, now));
-        }
-        "PREPARING" => {
-            ev.kind = "preparing".to_string();
-            ev.content = if is_preparing_round(payload) {
-                "直播结束（进入轮播）".to_string()
-            } else {
-                "直播结束".to_string()
-            };
-        }
+    let event = match base_cmd {
+        "LIVE" => BiliEvent::Live {
+            start_time: extract_live_start_time(payload, now),
+        },
+        "PREPARING" => BiliEvent::Preparing {
+            is_round: is_preparing_round(payload),
+        },
         "ROOM_CHANGE" => {
-            ev.kind = "room_change".to_string();
             let data = payload.get("data").unwrap_or(payload);
-            let title = data
-                .get("title")
-                .or_else(|| payload.get("title"))
-                .and_then(non_empty_str);
-            let area = data
-                .get("area_name")
-                .or_else(|| payload.get("area_name"))
-                .and_then(non_empty_str);
-            let parent_area = data
-                .get("parent_area_name")
-                .or_else(|| payload.get("parent_area_name"))
-                .and_then(non_empty_str);
-            ev.title = title.clone();
-            ev.area_name = area.clone();
-            ev.parent_area_name = parent_area.clone();
-            let area_label = area.or(parent_area).unwrap_or_default();
-            let title_str = title.unwrap_or_default();
-            ev.content = match (title_str.is_empty(), area_label.is_empty()) {
-                (false, false) => format!("{} [{}]", title_str, area_label),
-                (false, true) => title_str,
-                (true, false) => area_label,
-                (true, true) => "房间信息变更".to_string(),
-            };
+            BiliEvent::RoomChange {
+                title: data
+                    .get("title")
+                    .or_else(|| payload.get("title"))
+                    .and_then(non_empty_str),
+                area_name: data
+                    .get("area_name")
+                    .or_else(|| payload.get("area_name"))
+                    .and_then(non_empty_str),
+                parent_area_name: data
+                    .get("parent_area_name")
+                    .or_else(|| payload.get("parent_area_name"))
+                    .and_then(non_empty_str),
+            }
         }
         "ROOM_SILENT_ON" | "ROOM_SILENT_OFF" => {
-            ev.kind = "room_silent".to_string();
             let data = payload.get("data").unwrap_or(payload);
-            let stype = data.get("type").and_then(non_empty_str).unwrap_or_default();
+            let silent_type = data.get("type").and_then(non_empty_str);
             let level = data.get("level").and_then(value_as_u64).unwrap_or(0);
             let second = data.get("second").and_then(value_as_u64).unwrap_or(0);
-            ev.content = if base_cmd == "ROOM_SILENT_OFF" || stype == "off" {
-                "关闭房间禁言".to_string()
-            } else if level > 0 {
-                format!("开启房间禁言 (类型:{} 等级:{})", stype, level)
-            } else if second > 0 {
-                format!("开启房间禁言 ({}s)", second)
-            } else {
-                "开启房间禁言".to_string()
-            };
+            let enabled = base_cmd != "ROOM_SILENT_OFF" && silent_type.as_deref() != Some("off");
+            BiliEvent::RoomSilent {
+                enabled,
+                silent_type,
+                level,
+                second,
+            }
         }
         "ROOM_BLOCK_MSG" => {
-            ev.kind = "room_block".to_string();
             let data = payload.get("data").unwrap_or(payload);
-            ev.uid = data
-                .get("uid")
-                .or_else(|| payload.get("uid"))
-                .and_then(value_as_u64)
-                .unwrap_or(0);
-            ev.uname = data
-                .get("uname")
-                .or_else(|| payload.get("uname"))
-                .and_then(non_empty_str)
-                .unwrap_or_default();
-            ev.content = "被禁言".to_string();
+            BiliEvent::RoomBlock {
+                uid: data
+                    .get("uid")
+                    .or_else(|| payload.get("uid"))
+                    .and_then(value_as_u64)
+                    .unwrap_or(0),
+                uname: data
+                    .get("uname")
+                    .or_else(|| payload.get("uname"))
+                    .and_then(non_empty_str)
+                    .unwrap_or_default(),
+            }
         }
-        "WARNING" => {
-            ev.kind = "warning".to_string();
-            ev.content = payload
+        "WARNING" => BiliEvent::Warning {
+            message: payload
                 .get("msg")
                 .or_else(|| payload.get("data").and_then(|d| d.get("msg")))
                 .and_then(non_empty_str)
-                .unwrap_or_else(|| "超管警告".to_string());
-        }
-        "CUT_OFF" => {
-            ev.kind = "cut_off".to_string();
-            ev.content = payload
+                .unwrap_or_else(|| "超管警告".to_string()),
+        },
+        "CUT_OFF" => BiliEvent::CutOff {
+            message: payload
                 .get("msg")
                 .or_else(|| payload.get("data").and_then(|d| d.get("msg")))
                 .and_then(non_empty_str)
-                .unwrap_or_else(|| "超管切断直播".to_string());
-        }
+                .unwrap_or_else(|| "超管切断直播".to_string()),
+        },
         "DANMU_MSG" => {
-            let info_opt = payload.get("info").and_then(|v| v.as_array());
+            let info_opt = payload.get("info").and_then(Value::as_array);
             let dm_pb = payload
                 .get("dm_v2")
                 .or_else(|| payload.get("data").and_then(|d| d.get("dm_v2")))
-                .and_then(|v| v.as_str())
+                .and_then(Value::as_str)
                 .and_then(|b64| BASE64_STANDARD.decode(b64.trim()).ok())
                 .and_then(|bytes| decode_dm(bytes.as_slice()));
             if info_opt.is_none() && dm_pb.is_none() {
                 return None;
             }
-            ev.kind = "chat".to_string();
+            let mut dm_ev = DanmuEvent::default();
+            let mut has_explicit_guard = false;
+
             if let Some(info) = info_opt {
                 if let Some(ts) = info.first().and_then(|v| v.get(4)).and_then(value_as_u64)
                     && ts > 1_000_000_000_000
                 {
-                    ev.timestamp = ts;
+                    timestamp_ms = ts;
                 }
-                ev.content = info
+                dm_ev.fontsize = info
+                    .first()
+                    .and_then(|v| v.get(2))
+                    .and_then(value_as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0);
+                dm_ev.color = info
+                    .first()
+                    .and_then(|v| v.get(3))
+                    .and_then(value_as_u64)
+                    .and_then(|v| u32::try_from(v).ok());
+                dm_ev.content = info
                     .get(1)
-                    .and_then(|v| v.as_str())
+                    .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                if let Some(user_arr) = info.get(2).and_then(|v| v.as_array()) {
-                    ev.uid = user_arr.first().and_then(value_as_u64).unwrap_or(0);
-                    if user_arr.get(2).and_then(value_as_u64) == Some(1) {
-                        ev.is_admin = Some(true);
-                    }
+
+                if let Some(user_arr) = info.get(2).and_then(Value::as_array) {
+                    dm_ev.user.uid = user_arr.first().and_then(value_as_u64).unwrap_or(0);
+                    dm_ev.is_admin = user_arr.get(2).and_then(value_as_u64) == Some(1);
                 }
-                if ev.uid == 0
-                    && let Some(uid) = info
-                        .first()
-                        .and_then(|v| v.get(15))
+
+                let meta = info.first().and_then(|v| v.get(15));
+                let extra_val = meta
+                    .and_then(|m| m.get("extra"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+
+                if dm_ev.user.uid == 0
+                    && let Some(uid) = meta
                         .and_then(|m| m.get("user"))
                         .and_then(|u| u.get("uid"))
                         .and_then(value_as_u64)
                         .filter(|&u| u > 0)
                 {
-                    ev.uid = uid;
+                    dm_ev.user.uid = uid;
                 }
-                ev.uname = extract_danmu_uname(info).unwrap_or_default();
-                if let Some(medal_arr) = info.get(3).and_then(|v| v.as_array())
+                dm_ev.user.uname =
+                    extract_danmu_uname_with_extra(info, extra_val.as_ref()).unwrap_or_default();
+                dm_ev.user.face = extract_danmu_face_with_extra(info, extra_val.as_ref());
+
+                if let Some(medal_arr) = info.get(3).and_then(Value::as_array)
                     && medal_arr.len() >= 2
+                    && let Some(name) = medal_arr.get(1).and_then(non_empty_str)
                 {
-                    let level = medal_arr.first().and_then(value_as_u64).map(|l| l as u32);
-                    let name = medal_arr.get(1).and_then(non_empty_str);
-                    let medal_room = medal_arr.get(3).and_then(value_as_u64).filter(|&id| id > 0);
-                    if name.is_some() {
-                        ev.medal_name = name;
-                        ev.medal_level = level;
-                        ev.medal_room_id = medal_room;
-                    }
+                    dm_ev.user.medal = Some(FanMedal {
+                        name,
+                        level: medal_arr
+                            .first()
+                            .and_then(value_as_u64)
+                            .and_then(|l| u32::try_from(l).ok())
+                            .unwrap_or(0),
+                        room_id: medal_arr.get(3).and_then(value_as_u64).filter(|&id| id > 0),
+                        anchor_uid: medal_arr
+                            .get(12)
+                            .and_then(value_as_u64)
+                            .filter(|&id| id > 0),
+                        guard_level: medal_arr
+                            .get(10)
+                            .and_then(value_as_u64)
+                            .and_then(GuardLevel::from_u64),
+                    });
                 }
-                ev.face = extract_danmu_face(info);
-                ev.emoticon = extract_danmu_emoticon(info);
-                ev.emots = extract_danmu_emots(info);
+
+                // Authoritative current-room guard level in DANMU_MSG (`info[7]`).
+                if let Some(raw_guard) = info.get(7).and_then(value_as_u64) {
+                    has_explicit_guard = true;
+                    dm_ev.user.guard_level = GuardLevel::from_u64(raw_guard);
+                } else {
+                    let uinfo_guard = meta
+                        .and_then(|m| m.get("user"))
+                        .and_then(|u| extract_uinfo_fields(u).room_guard_level)
+                        .or_else(|| {
+                            extra_val
+                                .as_ref()
+                                .and_then(|e| e.get("user"))
+                                .and_then(|u| extract_uinfo_fields(u).room_guard_level)
+                        });
+                    dm_ev.user.guard_level =
+                        resolve_room_guard(None, uinfo_guard, dm_ev.user.medal.as_ref(), ctx);
+                }
+
+                if let Some(extra) = extra_val.as_ref() {
+                    dm_ev.reply_mid = extra
+                        .get("reply_mid")
+                        .and_then(value_as_u64)
+                        .filter(|&id| id > 0);
+                    dm_ev.reply_uname = extra.get("reply_uname").and_then(non_empty_str);
+                }
+
+                dm_ev.emoticon = extract_danmu_emoticon(info);
+                dm_ev.emots = extract_danmu_emots(info, extra_val.as_ref());
                 let raw_dm_type = info
                     .first()
                     .and_then(|v| v.get(12))
                     .and_then(value_as_u64)
-                    .and_then(|n| u8::try_from(n).ok());
-                ev.dm_type = Some(if ev.emoticon.is_some() {
+                    .and_then(|n| u8::try_from(n).ok())
+                    .unwrap_or(0);
+                dm_ev.dm_type = if dm_ev.emoticon.is_some() {
                     1
                 } else {
-                    raw_dm_type.unwrap_or(0)
-                });
+                    raw_dm_type
+                };
             }
+
             if let Some(dm) = dm_pb.as_ref() {
-                apply_dm_pb(&mut ev, dm);
-                if ev.dm_type.is_none() {
-                    ev.dm_type = Some(0);
-                }
+                apply_dm_pb(&mut dm_ev, &mut timestamp_ms, dm, has_explicit_guard);
             }
+
+            BiliEvent::Danmu(dm_ev)
         }
         "SUPER_CHAT_MESSAGE" => {
             let data = payload.get("data")?;
-            ev.kind = "superchat".to_string();
-            populate_superchat_user_and_medal(data, &mut ev);
-            if let Some(uinfo) = data.get("uinfo").or_else(|| data.get("sender_uinfo")) {
-                apply_extracted_user(&mut ev, extract_uinfo_fields(uinfo));
-            }
-            ev.content = data
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let cny = data.get("price").and_then(value_as_u64).unwrap_or(0);
-            ev.price = cny.saturating_mul(1000);
-            ev.start_time = data
-                .get("start_time")
-                .and_then(value_as_u64)
-                .filter(|&t| t > 0);
+            let user = extract_superchat_user(data, ctx);
+            let price_cny = data.get("price").and_then(value_as_u64).unwrap_or(0);
+            BiliEvent::SuperChat(SuperChatEvent {
+                id: data.get("id").and_then(value_as_u64).filter(|&id| id > 0),
+                user,
+                message: data
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                price_cny,
+                price_gold: price_cny.saturating_mul(1000),
+                start_time: data
+                    .get("start_time")
+                    .and_then(value_as_u64)
+                    .filter(|&t| t > 0),
+                end_time: data
+                    .get("end_time")
+                    .and_then(value_as_u64)
+                    .filter(|&t| t > 0),
+            })
         }
         "SUPER_CHAT_MESSAGE_DELETE" => {
             let data = payload.get("data")?;
             let ids: Vec<u64> = data
                 .get("ids")
-                .and_then(|v| v.as_array())
+                .and_then(Value::as_array)
                 .map(|arr| arr.iter().filter_map(value_as_u64).collect())
                 .unwrap_or_default();
             if ids.is_empty() {
                 return None;
             }
-            ev.kind = "superchat_delete".to_string();
-            ev.ids = Some(ids);
-            ev.content = "撤回醒目留言".to_string();
+            BiliEvent::SuperChatDelete { ids }
         }
         "SEND_GIFT" => {
             let data = payload.get("data")?;
-            ev.kind = "gift".to_string();
-            if !parse_gift_data(data, &mut ev) {
-                return None;
-            }
+            BiliEvent::Gift(parse_gift_json(data, ctx)?)
         }
         "COMBO_SEND" | "GIFT_COMBO" => {
             let data = payload.get("data")?;
-            if !parse_combo_end_data(data, &mut ev) {
-                return None;
-            }
+            BiliEvent::ComboEnd(parse_combo_end_json(data, ctx)?)
         }
         "GUARD_BUY" => {
-            // Single-source guard dedup: ignore redundant GUARD_BUY in collector; rely on USER_TOAST_MSG(/V2)
+            // Single-source guard dedup: ignore redundant GUARD_BUY; rely on USER_TOAST_MSG(/V2)
             return None;
         }
         "USER_TOAST_MSG" | "USER_TOAST_MSG_V2" => {
             let data = payload.get("data")?;
-            if !parse_user_toast_data(data, &mut ev) {
-                return None;
-            }
-            ev.kind = "guard".to_string();
+            BiliEvent::Guard(parse_user_toast_json(data, ctx)?)
         }
         "INTERACT_WORD" => {
             let data = payload.get("data")?;
             let msg_type = data.get("msg_type").and_then(value_as_u64).unwrap_or(1);
-            let (kind, content) = parse_interact_msg_type(msg_type)?;
+            let interact_type = InteractType::from_u64(msg_type)?;
             let trigger_ms = data
                 .get("trigger_time")
                 .and_then(value_as_u64)
                 .map(|t| normalize_bili_ts_ms(t, 0))
                 .unwrap_or(0);
-            ev.timestamp = if trigger_ms > 0 {
+            timestamp_ms = if trigger_ms > 0 {
                 trigger_ms
             } else if let Some(ts) = data.get("timestamp").and_then(value_as_u64) {
                 normalize_bili_ts_ms(ts, now)
             } else {
                 now
             };
-            ev.uid = data.get("uid").and_then(value_as_u64).unwrap_or(0);
-            ev.uname = data
-                .get("uname")
-                .and_then(non_empty_str)
-                .unwrap_or_default();
-            ev.msg_type = u32::try_from(msg_type).ok();
-            if let Some(m) = data.get("fans_medal") {
-                let (mn, ml, mr) = extract_medal_from_obj(m);
-                ev.medal_name = mn;
-                ev.medal_level = ml;
-                ev.medal_room_id = mr;
+            let user = extract_user_from_data(data, ctx);
+            BiliEvent::Interact {
+                user,
+                interact_type,
             }
-            if let Some(uinfo) = data.get("uinfo") {
-                apply_extracted_user(&mut ev, extract_uinfo_fields(uinfo));
-            }
-            ev.kind = kind.to_string();
-            ev.content = content.to_string();
         }
         "INTERACT_WORD_V2" => {
             let data = payload.get("data")?;
             let pb_b64 = data.get("pb")?.as_str()?;
             let bytes = BASE64_STANDARD.decode(pb_b64).ok()?;
             let decoded = decode_interact_word(bytes.as_slice())?;
-            let (kind, content) = parse_interact_msg_type(u64::from(decoded.msg_type))?;
-            // Field 8 (`timestamp_ms`) is actually Bilibili's priority-queue `score`,
-            // which is often boosted hours into the future for VIP/medal/guard users.
-            // Prefer `trigger_time` (ns) and `timestamp` (s) for wall-clock event time.
+            let interact_type = InteractType::from_u64(u64::from(decoded.msg_type))?;
+
             let trigger_ms = if decoded.trigger_time > 0 {
                 normalize_bili_ts_ms(decoded.trigger_time, 0)
             } else {
                 0
             };
-            ev.timestamp = if trigger_ms > 0 {
+            timestamp_ms = if trigger_ms > 0 {
                 trigger_ms
             } else if decoded.timestamp > 0 {
                 normalize_bili_ts_ms(u64::from(decoded.timestamp), now)
             } else {
                 now
             };
-            ev.uid = decoded.uid;
-            ev.uname = decoded.username.trim().to_string();
-            ev.msg_type = Some(decoded.msg_type);
-            ev.guard_level = (decoded.guard_type > 0)
-                .then(|| u8::try_from(decoded.guard_type).ok())
-                .flatten()
-                .or_else(|| {
-                    (decoded.privilege_type > 0)
-                        .then(|| u8::try_from(decoded.privilege_type).ok())
-                        .flatten()
-                });
-            if let Some(m) = decoded.medal.as_ref() {
-                apply_pb_medal(&mut ev, &m.name, m.level, m.guard_level);
-            }
+
+            let mut user = UserBrief {
+                uid: decoded.uid,
+                uname: decoded.username.trim().to_string(),
+                face: None,
+                medal: decoded.medal.as_ref().and_then(|m| {
+                    let name = m.name.trim();
+                    (!name.is_empty()).then(|| FanMedal {
+                        name: name.to_string(),
+                        level: m.level,
+                        room_id: (m.room_id > 0).then_some(u64::from(m.room_id)),
+                        anchor_uid: (m.ruid > 0).then_some(m.ruid),
+                        guard_level: GuardLevel::from_u64(u64::from(m.guard_level)),
+                    })
+                }),
+                guard_level: None,
+            };
+            let direct_guard = GuardLevel::from_u64(u64::from(decoded.guard_type))
+                .or_else(|| GuardLevel::from_u64(u64::from(decoded.privilege_type)));
             if let Some(uinfo) = decoded.uinfo.as_ref() {
-                apply_extracted_user(&mut ev, extract_event_user_info(uinfo));
+                merge_extracted_user(&mut user, extract_event_user_info(uinfo), direct_guard, ctx);
+            } else {
+                user.guard_level = resolve_room_guard(direct_guard, None, user.medal.as_ref(), ctx);
             }
-            ev.kind = kind.to_string();
-            ev.content = content.to_string();
+
+            BiliEvent::Interact {
+                user,
+                interact_type,
+            }
         }
         "ENTRY_EFFECT" => {
             let data = payload.get("data")?;
-            ev.kind = "guard_enter".to_string();
-            ev.uid = data.get("uid").and_then(value_as_u64).unwrap_or(0);
-            ev.face = data
-                .get("face")
-                .and_then(non_empty_str)
-                .map(|u| normalize_bili_url(&u));
-            ev.guard_level = data
+            let direct_guard = data
                 .get("privilege_type")
                 .and_then(value_as_u64)
-                .filter(|&p| p > 0)
-                .and_then(|p| u8::try_from(p).ok());
+                .and_then(GuardLevel::from_u64);
+            let mut user = UserBrief {
+                uid: data.get("uid").and_then(value_as_u64).unwrap_or(0),
+                uname: String::new(),
+                face: data
+                    .get("face")
+                    .and_then(non_empty_str)
+                    .map(|u| normalize_bili_url(&u)),
+                medal: None,
+                guard_level: direct_guard,
+            };
             if let Some(uinfo) = data.get("uinfo") {
-                apply_extracted_user(&mut ev, extract_uinfo_fields(uinfo));
+                merge_extracted_user(&mut user, extract_uinfo_fields(uinfo), direct_guard, ctx);
             }
             let copy = data
                 .get("copy_writing")
-                .and_then(|v| v.as_str())
+                .and_then(Value::as_str)
                 .unwrap_or("");
             let (parsed_uname, clean_copy) = extract_entry_effect_copy(copy);
-            if ev.uname.is_empty()
+            if user.uname.is_empty()
                 && let Some(name) = parsed_uname
             {
-                ev.uname = name;
+                user.uname = name;
             }
-            ev.content = if clean_copy.is_empty() {
-                format!("欢迎 {} 进入直播间", ev.uname)
+            let copy_writing = if clean_copy.is_empty() {
+                format!("欢迎 {} 进入直播间", user.uname)
             } else {
                 clean_copy
             };
+            BiliEvent::GuardEnter { user, copy_writing }
         }
         "LIKE_INFO_V3_CLICK" => {
             let data = payload.get("data")?;
-            ev.kind = "like".to_string();
-            ev.uid = data.get("uid").and_then(value_as_u64).unwrap_or(0);
-            ev.uname = data
-                .get("uname")
-                .and_then(non_empty_str)
-                .unwrap_or_default();
-            ev.content = data
+            let user = extract_user_from_data(data, ctx);
+            let like_text = data
                 .get("like_text")
                 .and_then(non_empty_str)
                 .unwrap_or_else(|| "为主播点赞了".to_string());
-            if let Some(m) = data.get("fans_medal") {
-                let (mn, ml, mr) = extract_medal_from_obj(m);
-                ev.medal_name = mn;
-                ev.medal_level = ml;
-                ev.medal_room_id = mr;
-            }
-            if let Some(uinfo) = data.get("uinfo") {
-                apply_extracted_user(&mut ev, extract_uinfo_fields(uinfo));
-            }
+            BiliEvent::LikeClick { user, like_text }
         }
         "LIKE_INFO_V3_UPDATE" => {
             let click_count = payload
                 .get("data")
                 .and_then(|d| d.get("click_count"))
                 .and_then(value_as_u64)?;
-            ev.kind = "like_update".to_string();
-            ev.room_like_count = Some(click_count);
+            BiliEvent::LikeUpdate { click_count }
+        }
+        "ONLINE_RANK_COUNT" => {
+            let data = payload.get("data")?;
+            BiliEvent::OnlineRankCount {
+                count: data.get("count").and_then(value_as_u64).unwrap_or(0),
+                online_count: data.get("online_count").and_then(value_as_u64).unwrap_or(0),
+            }
         }
         _ => return None,
+    };
+
+    Some(EventEnvelope {
+        seq: 0,
+        timestamp_ms,
+        room_id: ctx.room_id,
+        room_uname: ctx.room_uname.to_string(),
+        raw_cmd,
+        event,
+    })
+}
+
+/// Parse `xlive/web-room/v1/index/getDanmuInfo` JSON into [`DanmuInfo`].
+pub fn parse_danmu_info_json(json: &Value) -> Result<DanmuInfo, BiliError> {
+    let code = json["code"].as_i64().unwrap_or(-1);
+    if code != 0 {
+        return Err(BiliError::Api {
+            endpoint: "getDanmuInfo",
+            code,
+            message: json["message"].as_str().unwrap_or("unknown").to_string(),
+        });
+    }
+    let data = &json["data"];
+    let token = data["token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| BiliError::Json {
+            context: "getDanmuInfo",
+            message: "missing data.token".to_string(),
+        })?
+        .to_string();
+
+    let mut host_list: Vec<DanmuServer> = data["host_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let host = s["host"]
+                .as_str()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())?;
+            Some(DanmuServer {
+                host: host.to_string(),
+                port: s["port"]
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok())
+                    .unwrap_or(2243),
+                wss_port: s["wss_port"]
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok())
+                    .unwrap_or(443),
+                ws_port: s["ws_port"]
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok())
+                    .unwrap_or(2244),
+            })
+        })
+        .collect();
+    if host_list.is_empty() {
+        host_list.push(DanmuServer::default());
     }
 
-    Some(ev)
+    Ok(DanmuInfo { token, host_list })
+}
+
+/// Parse Bilibili `giftConfig` or `roomGiftList` JSON into [`GiftConfigItem`]s.
+pub fn parse_gift_config_json(json: &Value) -> Result<Vec<GiftConfigItem>, BiliError> {
+    let code = json["code"].as_i64().unwrap_or(-1);
+    if code != 0 {
+        return Err(BiliError::Api {
+            endpoint: "giftConfig",
+            code,
+            message: json["message"].as_str().unwrap_or("unknown").to_string(),
+        });
+    }
+    let data = &json["data"];
+    let list = data
+        .get("list")
+        .or_else(|| data.get("global_gift").and_then(|g| g.get("list")))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let items = list
+        .iter()
+        .filter_map(|item| {
+            let id = item
+                .get("id")
+                .or_else(|| item.get("gift_id"))
+                .and_then(value_as_u64)
+                .and_then(|v| u32::try_from(v).ok())?;
+            let name = item.get("name").and_then(non_empty_str)?;
+            let price = item.get("price").and_then(value_as_u64).unwrap_or(0);
+            let coin_type = CoinType::from_str_lossy(
+                item.get("coin_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("gold"),
+            );
+            let img_basic = item
+                .get("img_basic")
+                .and_then(non_empty_str)
+                .map(|u| normalize_bili_url(&u));
+            let webp = item
+                .get("webp")
+                .and_then(non_empty_str)
+                .map(|u| normalize_bili_url(&u));
+            Some(GiftConfigItem {
+                id,
+                name,
+                price,
+                coin_type,
+                img_basic,
+                webp,
+            })
+        })
+        .collect();
+    Ok(items)
 }
 
 /// Parse cumulative room total likes from `xlive/web-room/v1/index/getInfoByRoom` JSON.
 pub fn parse_room_like_total_json(json: &Value) -> Option<u64> {
-    if json.get("code").and_then(|v| v.as_i64()) != Some(0) {
+    if json.get("code").and_then(Value::as_i64) != Some(0) {
         return None;
     }
     json.get("data")?
@@ -1205,7 +1529,7 @@ pub fn parse_room_like_total_json(json: &Value) -> Option<u64> {
         .and_then(value_as_u64)
 }
 
-/// Parse `https://api.live.bilibili.com/room/v1/Room/get_info` JSON response into `RoomInfoSnapshot`.
+/// Parse `https://api.live.bilibili.com/room/v1/Room/get_info` JSON response into [`RoomInfoSnapshot`].
 pub fn parse_room_get_info_json(
     json: &Value,
     uname_override: Option<&str>,
@@ -1259,10 +1583,9 @@ pub fn parse_room_get_info_json(
 /// Parse currently active SuperChats returned by `av/v1/SuperChat/getMessageList`.
 pub fn parse_active_super_chats_json(
     json: &Value,
-    room_id: u64,
-    room_uname: &str,
+    ctx: &RoomContext<'_>,
     now_ms: u64,
-) -> Vec<RawBiliEvent> {
+) -> Vec<EventEnvelope> {
     if json["code"].as_i64() != Some(0) {
         return Vec::new();
     }
@@ -1278,7 +1601,7 @@ pub fn parse_active_super_chats_json(
         }
         let Some(message) = item
             .get("message")
-            .and_then(|v| v.as_str())
+            .and_then(Value::as_str)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         else {
@@ -1290,35 +1613,37 @@ pub fn parse_active_super_chats_json(
             .or_else(|| item.get("ts"))
             .and_then(value_as_u64)
             .unwrap_or(0);
-        let timestamp = if start_sec > 1_000_000_000 {
+        let timestamp_ms = if start_sec > 1_000_000_000 {
             start_sec.saturating_mul(1000)
         } else {
             now_ms
         };
 
-        let mut ev = RawBiliEvent {
-            timestamp,
-            room_id,
-            room_uname: room_uname.to_string(),
-            kind: "superchat".to_string(),
-            content: message,
-            price: item
-                .get("price")
-                .and_then(value_as_u64)
-                .unwrap_or(0)
-                .saturating_mul(1000),
-            start_time: item
-                .get("start_time")
-                .and_then(value_as_u64)
-                .filter(|&t| t > 0),
+        let price_cny = item.get("price").and_then(value_as_u64).unwrap_or(0);
+        let user = extract_superchat_user(item, ctx);
+
+        events.push(EventEnvelope {
+            seq: 0,
+            timestamp_ms,
+            room_id: ctx.room_id,
+            room_uname: ctx.room_uname.to_string(),
             raw_cmd: "SUPER_CHAT_MESSAGE".to_string(),
-            ..Default::default()
-        };
-        populate_superchat_user_and_medal(item, &mut ev);
-        events.push(ev);
+            event: BiliEvent::SuperChat(SuperChatEvent {
+                id: item.get("id").and_then(value_as_u64).filter(|&id| id > 0),
+                user,
+                message,
+                price_cny,
+                price_gold: price_cny.saturating_mul(1000),
+                start_time: item
+                    .get("start_time")
+                    .and_then(value_as_u64)
+                    .filter(|&t| t > 0),
+                end_time: (end_time_sec > 0).then_some(end_time_sec),
+            }),
+        });
     }
 
-    events.sort_by_key(|e| e.timestamp);
+    events.sort_by_key(|e| e.timestamp_ms);
     events
 }
 
@@ -1388,13 +1713,14 @@ pub fn parse_get_info_by_room_json(
 pub fn parse_room_init_json(
     json: &Value,
     fallback_room_id: u64,
-) -> Result<RoomInfoSnapshot, String> {
-    if json["code"].as_i64() != Some(0) {
-        return Err(format!(
-            "Bilibili room_init failed (code {}): {}",
-            json["code"].as_i64().unwrap_or(-1),
-            json["message"].as_str().unwrap_or("unknown")
-        ));
+) -> Result<RoomInfoSnapshot, BiliError> {
+    let code = json["code"].as_i64().unwrap_or(-1);
+    if code != 0 {
+        return Err(BiliError::Api {
+            endpoint: "room_init",
+            code,
+            message: json["message"].as_str().unwrap_or("unknown").to_string(),
+        });
     }
     let data = &json["data"];
     let long_id = value_as_u64(&data["room_id"]).unwrap_or(fallback_room_id);
@@ -1431,24 +1757,30 @@ pub fn parse_set_cookie_buvid3(set_cookies: &[String]) -> Option<String> {
 }
 
 /// Parse `https://passport.bilibili.com/x/passport-login/web/qrcode/generate` JSON.
-pub fn parse_qr_generate_response(resp: &Value) -> Result<QrCodeInfo, String> {
+pub fn parse_qr_generate_response(resp: &Value) -> Result<QrCodeInfo, BiliError> {
     let code = resp["code"].as_i64().unwrap_or(-1);
     if code != 0 {
-        return Err(format!(
-            "QR generate API failed (code {}): {}",
+        return Err(BiliError::Api {
+            endpoint: "qrcode/generate",
             code,
-            resp["message"].as_str().unwrap_or("unknown")
-        ));
+            message: resp["message"].as_str().unwrap_or("unknown").to_string(),
+        });
     }
     let url = resp["data"]["url"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "QR generate response missing data.url".to_string())?
+        .ok_or_else(|| BiliError::Json {
+            context: "qrcode/generate",
+            message: "missing data.url".to_string(),
+        })?
         .to_string();
     let qrcode_key = resp["data"]["qrcode_key"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "QR generate response missing data.qrcode_key".to_string())?
+        .ok_or_else(|| BiliError::Json {
+            context: "qrcode/generate",
+            message: "missing data.qrcode_key".to_string(),
+        })?
         .to_string();
     Ok(QrCodeInfo { url, qrcode_key })
 }
@@ -1480,7 +1812,6 @@ fn parse_room_quick_item(item: &Value) -> Option<RoomQuickItem> {
 }
 
 /// Parse `https://api.live.bilibili.com/relation/v1/feed/feed_list` JSON into live followed rooms.
-/// Returns `None` when the response indicates an API error so fallback endpoints can run.
 pub fn parse_following_feed_list_response(json: &Value) -> Option<Vec<RoomQuickItem>> {
     if json["code"].as_i64() != Some(0) {
         return None;
@@ -1511,7 +1842,7 @@ pub fn apply_room_meta_cmd(
     payload: &Value,
     now_ms: u64,
 ) -> RoomMetaUpdate {
-    let cmd = payload.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
+    let cmd = payload.get("cmd").and_then(Value::as_str).unwrap_or("");
     let base_cmd = cmd.split(':').next().unwrap_or(cmd);
     match base_cmd {
         "LIVE" => {
@@ -1588,51 +1919,50 @@ impl EventNormalizer {
         self.seq
     }
 
-    fn warm_or_backfill_avatar(&mut self, uid: u64, face: &mut Option<String>) {
-        if uid == 0 {
+    fn warm_or_backfill_avatar(&mut self, user: &mut UserBrief) {
+        if user.uid == 0 {
             return;
         }
-        if let Some(existing) = face.as_ref().filter(|s| !s.is_empty()) {
-            self.avatar_cache.put(uid, existing.clone());
-        } else if let Some(cached) = self.avatar_cache.get(&uid) {
-            *face = Some(cached.clone());
+        if let Some(existing) = user.face.as_ref().filter(|s| !s.is_empty()) {
+            self.avatar_cache.put(user.uid, existing.clone());
+        } else if let Some(cached) = self.avatar_cache.get(&user.uid) {
+            user.face = Some(cached.clone());
         } else {
-            *face = None;
+            user.face = None;
         }
     }
 
+    /// Process a command payload in a single pass with current-room guard normalization.
     pub fn process_payload(
         &mut self,
         cmd: &str,
         payload: &Value,
-        room_id: u64,
-        room_uname: &str,
-    ) -> Vec<RawBiliEvent> {
-        let raw_cmd = payload.get("cmd").and_then(|c| c.as_str()).unwrap_or(cmd);
+        ctx: &RoomContext<'_>,
+    ) -> Vec<EventEnvelope> {
+        let raw_cmd = payload.get("cmd").and_then(Value::as_str).unwrap_or(cmd);
         let base_cmd = raw_cmd.split(':').next().unwrap_or(raw_cmd);
 
         // Warm avatar cache from GUARD_BUY even though GUARD_BUY itself is skipped downstream
         if base_cmd == "GUARD_BUY" {
             if let Some(data) = payload.get("data") {
-                let mut temp = RawBiliEvent::default();
-                populate_user_from_data(data, &mut temp);
-                self.warm_or_backfill_avatar(temp.uid, &mut temp.face);
+                let mut user = extract_user_from_data(data, ctx);
+                self.warm_or_backfill_avatar(&mut user);
             }
             return Vec::new();
         }
 
-        let events = parse_bili_cmd_events(cmd, payload, room_id, room_uname);
+        let events = parse_bili_cmd_events(cmd, payload, ctx);
         let mut out = Vec::with_capacity(events.len());
-        for mut ev in events {
-            self.warm_or_backfill_avatar(ev.uid, &mut ev.face);
+        for mut env in events {
+            if let Some(user) = env.user_mut() {
+                self.warm_or_backfill_avatar(user);
+            }
 
-            if ev.kind == "guard" {
-                if !matches!(base_cmd, "USER_TOAST_MSG" | "USER_TOAST_MSG_V2")
-                    || ev.guard_level.unwrap_or(0) == 0
-                {
+            if let BiliEvent::Guard(ref g) = env.event {
+                if !matches!(base_cmd, "USER_TOAST_MSG" | "USER_TOAST_MSG_V2") {
                     continue;
                 }
-                if let Some(pf) = ev
+                if let Some(pf) = g
                     .payflow_id
                     .as_deref()
                     .map(str::trim)
@@ -1645,285 +1975,14 @@ impl EventNormalizer {
                 }
             }
 
-            if ev.kind == "combo_end" {
-                ev.seq = 0;
+            if matches!(env.event, BiliEvent::ComboEnd(_)) {
+                env.seq = 0;
             } else {
-                ev.seq = self.next_seq();
+                env.seq = self.next_seq();
             }
-            out.push(ev);
+            out.push(env);
         }
         out
-    }
-
-    /// Process a command payload and normalize every event's `guard_level` strictly
-    /// against the current room (`room_id` / `anchor_uid`), eliminating cross-room
-    /// worn-medal guard leakage and filling `DANMU_MSG` current-room guard info.
-    pub fn process_payload_for_room(
-        &mut self,
-        cmd: &str,
-        payload: &Value,
-        enriched_pb: Option<&Value>,
-        room_id: u64,
-        anchor_uid: u64,
-        room_uname: &str,
-    ) -> Vec<RawBiliEvent> {
-        let mut events = self.process_payload(cmd, payload, room_id, room_uname);
-        for ev in &mut events {
-            normalize_current_room_guard_level(cmd, payload, enriched_pb, room_id, anchor_uid, ev);
-        }
-        events
-    }
-}
-
-fn valid_guard_level(raw: u64) -> Option<u8> {
-    (1..=3).contains(&raw).then_some(raw as u8)
-}
-
-fn field_guard_level(obj: &Value, key: &str) -> Option<u8> {
-    obj.get(key)
-        .and_then(value_as_u64)
-        .and_then(valid_guard_level)
-}
-
-fn uinfo_room_guard_level(uinfo: &Value) -> Option<u8> {
-    uinfo
-        .get("guard")
-        .and_then(|g| field_guard_level(g, "level"))
-}
-
-fn medal_matches_current_room(medal: &Value, room_id: u64, anchor_uid: u64) -> bool {
-    let medal_room = medal
-        .get("anchor_roomid")
-        .or_else(|| medal.get("room_id"))
-        .and_then(value_as_u64)
-        .unwrap_or(0);
-    if room_id > 0 && medal_room > 0 {
-        return medal_room == room_id;
-    }
-    let medal_anchor_uid = medal
-        .get("target_id")
-        .or_else(|| medal.get("ruid"))
-        .and_then(value_as_u64)
-        .unwrap_or(0);
-    anchor_uid > 0 && medal_anchor_uid > 0 && medal_anchor_uid == anchor_uid
-}
-
-fn medal_room_guard_level(medal: &Value, room_id: u64, anchor_uid: u64) -> Option<u8> {
-    medal_matches_current_room(medal, room_id, anchor_uid)
-        .then(|| field_guard_level(medal, "guard_level"))
-        .flatten()
-}
-
-fn uinfo_medal_room_guard_level(uinfo: &Value, room_id: u64, anchor_uid: u64) -> Option<u8> {
-    uinfo
-        .get("medal")
-        .or_else(|| uinfo.get("fans_medal"))
-        .and_then(|m| medal_room_guard_level(m, room_id, anchor_uid))
-}
-
-fn resolve_enriched_pb<'a>(val: &'a Value, enriched: Option<&'a Value>) -> Cow<'a, Value> {
-    match enriched {
-        Some(existing) => Cow::Borrowed(existing),
-        None => Cow::Owned(enrich_raw_json_with_pb_decoded(val)),
-    }
-}
-
-fn medal_belongs_to_other_room(medal: &Value, room_id: u64, anchor_uid: u64) -> bool {
-    let medal_room = medal
-        .get("anchor_roomid")
-        .or_else(|| medal.get("room_id"))
-        .and_then(value_as_u64)
-        .unwrap_or(0);
-    if room_id > 0 && medal_room > 0 {
-        return medal_room != room_id;
-    }
-    let medal_anchor_uid = medal
-        .get("target_id")
-        .or_else(|| medal.get("ruid"))
-        .and_then(value_as_u64)
-        .unwrap_or(0);
-    anchor_uid > 0 && medal_anchor_uid > 0 && medal_anchor_uid != anchor_uid
-}
-
-fn resolve_guard_from_obj(
-    obj: &Value,
-    direct_level: Option<u8>,
-    uinfo_keys: &[&str],
-    medal_key: &str,
-    room_id: u64,
-    anchor_uid: u64,
-) -> Option<u8> {
-    if direct_level.is_some() {
-        return direct_level;
-    }
-    let uinfo = uinfo_keys.iter().find_map(|k| obj.get(*k));
-    let worn_other_room_medal = obj
-        .get(medal_key)
-        .is_some_and(|m| medal_belongs_to_other_room(m, room_id, anchor_uid))
-        || uinfo
-            .and_then(|u| u.get("medal").or_else(|| u.get("fans_medal")))
-            .is_some_and(|m| medal_belongs_to_other_room(m, room_id, anchor_uid));
-    if worn_other_room_medal {
-        return None;
-    }
-    uinfo
-        .and_then(uinfo_room_guard_level)
-        .or_else(|| {
-            obj.get(medal_key)
-                .and_then(|m| medal_room_guard_level(m, room_id, anchor_uid))
-        })
-        .or_else(|| uinfo.and_then(|u| uinfo_medal_room_guard_level(u, room_id, anchor_uid)))
-}
-
-fn danmu_current_room_guard_level(
-    val: &Value,
-    enriched_pb: Option<&Value>,
-    room_id: u64,
-    anchor_uid: u64,
-) -> Option<u8> {
-    if let Some(info) = val.get("info").and_then(Value::as_array) {
-        // Canonical current-room guard level in DANMU_MSG (`info[7]`: 1=总督, 2=提督, 3=舰长, 0=none).
-        // When `info[7]` is explicitly present (including `0`), treat it as authoritative so a
-        // cross-room `user.guard.level` cannot leak through.
-        if let Some(raw) = info.get(7).and_then(value_as_u64) {
-            return valid_guard_level(raw);
-        }
-        // Fallback to `info[0][15].user.guard.level` (and nested `extra.user.guard.level`)
-        if let Some(meta) = info.first().and_then(|v| v.get(15)) {
-            if let Some(level) = meta.get("user").and_then(uinfo_room_guard_level) {
-                return Some(level);
-            }
-            if let Some(extra_str) = meta.get("extra").and_then(Value::as_str)
-                && let Ok(extra_val) = serde_json::from_str::<Value>(extra_str)
-                && let Some(level) = extra_val.get("user").and_then(uinfo_room_guard_level)
-            {
-                return Some(level);
-            }
-        }
-        // Fallback to medal array `info[3]` ONLY when the worn medal belongs to the current room
-        if let Some(medal_arr) = info.get(3).and_then(Value::as_array) {
-            let medal_room = medal_arr.get(3).and_then(value_as_u64).unwrap_or(0);
-            let medal_uid = medal_arr.get(12).and_then(value_as_u64).unwrap_or(0);
-            let same_room = (room_id > 0 && medal_room > 0 && medal_room == room_id)
-                || (anchor_uid > 0 && medal_uid > 0 && medal_uid == anchor_uid);
-            if same_room
-                && let Some(level) = medal_arr
-                    .get(10)
-                    .and_then(value_as_u64)
-                    .and_then(valid_guard_level)
-            {
-                return Some(level);
-            }
-        }
-    }
-
-    // Protobuf `dm_v2` current-room guard field (`user.guard.level`)
-    if enriched_pb.is_none()
-        && val.get("dm_v2").is_none()
-        && val.get("data").and_then(|d| d.get("dm_v2")).is_none()
-    {
-        return None;
-    }
-    let decoded_root = resolve_enriched_pb(val, enriched_pb);
-    decoded_root
-        .get("dm_v2_decoded")
-        .or_else(|| {
-            decoded_root
-                .get("data")
-                .and_then(|d| d.get("dm_v2_decoded"))
-        })
-        .and_then(|dm| dm.get("user"))
-        .and_then(uinfo_room_guard_level)
-}
-
-/// Normalize `guard_level` strictly to the current room's Captain/Admiral/Governor (`1..=3`),
-/// filling `DANMU_MSG` current-room guard info and stripping cross-room worn-medal guard leakage.
-pub fn normalize_current_room_guard_level(
-    cmd: &str,
-    val: &Value,
-    enriched_pb: Option<&Value>,
-    room_id: u64,
-    anchor_uid: u64,
-    ev: &mut RawBiliEvent,
-) {
-    let raw_cmd = val.get("cmd").and_then(Value::as_str).unwrap_or(cmd).trim();
-    let base_cmd = raw_cmd.split(':').next().unwrap_or(raw_cmd);
-
-    ev.guard_level = match base_cmd {
-        "DANMU_MSG" => danmu_current_room_guard_level(val, enriched_pb, room_id, anchor_uid),
-        "SUPER_CHAT_MESSAGE" => val.get("data").and_then(|d| {
-            let direct = d
-                .get("user_info")
-                .and_then(|u| field_guard_level(u, "guard_level"));
-            resolve_guard_from_obj(
-                d,
-                direct,
-                &["uinfo", "sender_uinfo"],
-                "medal_info",
-                room_id,
-                anchor_uid,
-            )
-        }),
-        "SEND_GIFT" => val.get("data").and_then(|d| {
-            let direct = field_guard_level(d, "guard_level");
-            resolve_guard_from_obj(
-                d,
-                direct,
-                &["sender_uinfo", "uinfo"],
-                "medal_info",
-                room_id,
-                anchor_uid,
-            )
-        }),
-        "SEND_GIFT_V2" => resolve_enriched_pb(val, enriched_pb)
-            .get("data")
-            .and_then(|d| d.get("pb_decoded"))
-            .and_then(|pb| {
-                let direct = field_guard_level(pb, "guard_level");
-                resolve_guard_from_obj(
-                    pb,
-                    direct,
-                    &["sender_uinfo"],
-                    "medal_info",
-                    room_id,
-                    anchor_uid,
-                )
-            }),
-        "INTERACT_WORD" | "LIKE_INFO_V3_CLICK" => val.get("data").and_then(|d| {
-            resolve_guard_from_obj(d, None, &["uinfo"], "fans_medal", room_id, anchor_uid)
-        }),
-        "INTERACT_WORD_V2" => resolve_enriched_pb(val, enriched_pb)
-            .get("data")
-            .and_then(|d| d.get("pb_decoded"))
-            .and_then(|pb| {
-                let direct = field_guard_level(pb, "guard_type")
-                    .or_else(|| field_guard_level(pb, "privilege_type"));
-                resolve_guard_from_obj(pb, direct, &["uinfo"], "medal", room_id, anchor_uid)
-            }),
-        _ => ev.guard_level.filter(|l| (1..=3).contains(l)),
-    };
-
-    // Backfill `medal_room_id` for Protobuf events (e.g. `INTERACT_WORD_V2`) when the worn medal's
-    // `ruid` matches the current room's `anchor_uid`.
-    if ev.medal_room_id.is_none()
-        && ev.medal_name.is_some()
-        && room_id > 0
-        && anchor_uid > 0
-        && base_cmd == "INTERACT_WORD_V2"
-    {
-        let decoded_root = resolve_enriched_pb(val, enriched_pb);
-        let medal_matches_anchor = decoded_root
-            .get("data")
-            .and_then(|d| d.get("pb_decoded"))
-            .and_then(|pb| {
-                pb.get("uinfo")
-                    .and_then(|u| u.get("medal"))
-                    .or_else(|| pb.get("fans_medal"))
-            })
-            .is_some_and(|m| medal_matches_current_room(m, room_id, anchor_uid));
-        if medal_matches_anchor {
-            ev.medal_room_id = Some(room_id);
-        }
     }
 }
 
@@ -1931,306 +1990,236 @@ pub fn normalize_current_room_guard_level(
 mod tests {
     use super::*;
     use crate::pb::{
-        EventDm, EventDmEmoticon, EventDmMedal, EventDmUser, EventGiftItem, EventGiftMedal,
-        EventGuard, EventInteractMedal, EventInteractWord, EventSendGift, EventUserBase,
-        EventUserInfo, enrich_raw_json_with_pb_decoded,
+        EventBlindGift, EventDm, EventDmEmoticon, EventDmReply, EventDmUser, EventGiftInfo,
+        EventGiftItem, EventGuard, EventInteractMedal, EventInteractWord, EventSendGift,
+        EventUserBase, EventUserInfo, EventUserMedal,
     };
     use prost::Message as _;
     use serde_json::json;
 
+    fn test_ctx() -> RoomContext<'static> {
+        RoomContext::new(21465419, 10001, "主播A")
+    }
+
     #[test]
     fn test_parse_room_input_and_live_time_variants() {
-        assert_eq!(parse_room_input("21452505"), Some(21452505));
-        assert_eq!(parse_room_input("  21452505 (主播A) "), Some(21452505));
-        assert_eq!(parse_room_input("21452505（主播A）"), Some(21452505));
+        assert_eq!(parse_room_input("21465419"), Some(21465419));
         assert_eq!(
-            parse_room_input("https://live.bilibili.com/21452505?broadcast_type=0"),
-            Some(21452505)
+            parse_room_input("https://live.bilibili.com/21465419?from=search"),
+            Some(21465419)
         );
         assert_eq!(
-            parse_room_input("https://live.bilibili.com/h5/545068?from=search"),
-            Some(545068)
+            parse_room_input("https://live.bilibili.com/h5/7734200"),
+            Some(7734200)
         );
         assert_eq!(parse_room_input("0"), None);
-        assert_eq!(parse_room_input("not a room"), None);
+        assert_eq!(parse_room_input("not-a-room"), None);
 
-        // Shanghai UTC+8 timestamp check
         assert_eq!(
-            parse_bili_live_time_to_unix_secs(0, "2026-11-21 14:00:00"),
+            parse_bili_live_time_to_unix_secs(1, "2026-01-01 08:00:00"),
+            Some(1767225600)
+        );
+        assert_eq!(
+            parse_bili_live_time_to_unix_secs(0, "2026-01-01 08:00:00"),
             None
         );
         assert_eq!(
             parse_bili_live_time_to_unix_secs(1, "0000-00-00 00:00:00"),
             None
         );
-        let ts = parse_bili_live_time_to_unix_secs(1, "2026-11-21 08:00:00").unwrap();
-        assert_eq!(ts, 1795219200);
     }
 
     #[test]
-    fn test_parse_room_get_info_json() {
-        let resp = json!({
-            "code": 0,
-            "data": {
-                "uid": 123456,
-                "room_id": 21465419,
-                "short_id": 512,
-                "title": "歌杂试播",
-                "area_name": "虚拟日常",
-                "parent_area_name": "虚拟主播",
-                "live_status": 1,
-                "live_time": "2026-11-21 08:00:00"
-            }
-        });
-        let snap = parse_room_get_info_json(&resp, Some("主播A")).unwrap();
-        assert_eq!(snap.room_id, 21465419);
-        assert_eq!(snap.short_id, 512);
-        assert_eq!(snap.uid, 123456);
-        assert_eq!(snap.uname, "主播A");
-        assert_eq!(snap.title, "歌杂试播");
-        assert_eq!(snap.area_name, "虚拟日常");
-        assert_eq!(snap.parent_area_name, "虚拟主播");
-        assert_eq!(snap.live_status, 1);
-        assert_eq!(snap.start_time, Some(1795219200));
-
-        let ev = snap.to_raw_event(1795219205000);
-        assert_eq!(ev.seq, 0);
-        assert_eq!(ev.kind, "room_info");
-        assert_eq!(ev.offset_ms, 0);
-    }
-
-    #[test]
-    fn test_parse_extended_commands_and_pb_raw_enrichment() {
-        // ENTRY_EFFECT -> guard_enter
-        let entry_eff = json!({
-            "cmd": "ENTRY_EFFECT",
-            "data": {
-                "uid": 999,
-                "privilege_type": 3,
-                "copy_writing": "欢迎 <%舰长甲%> 进入直播间",
-                "face": "http://i0.hdslb.com/bfs/face/cap.jpg"
-            }
-        });
-        let ev_ge = parse_bili_cmd_json("ENTRY_EFFECT", &entry_eff, 21465419, "主播A").unwrap();
-        assert_eq!(ev_ge.kind, "guard_enter");
-        assert_eq!(ev_ge.uid, 999);
-        assert_eq!(ev_ge.uname, "舰长甲");
-        assert_eq!(ev_ge.guard_level, Some(3));
-        assert_eq!(ev_ge.content, "欢迎 舰长甲 进入直播间");
-
-        // ROOM_SILENT_ON & SUPER_CHAT_MESSAGE_DELETE
-        let silent = parse_bili_cmd_json(
-            "ROOM_SILENT_ON",
-            &json!({"cmd": "ROOM_SILENT_ON", "data": {"type": "medal", "level": 5}}),
-            21465419,
-            "主播A",
-        )
-        .unwrap();
-        assert_eq!(silent.kind, "room_silent");
-        assert!(silent.content.contains("5"));
-
-        let sc_del = parse_bili_cmd_json(
-            "SUPER_CHAT_MESSAGE_DELETE",
-            &json!({"cmd": "SUPER_CHAT_MESSAGE_DELETE", "data": {"ids": [101, 102]}}),
-            21465419,
-            "主播A",
-        )
-        .unwrap();
-        assert_eq!(sc_del.kind, "superchat_delete");
-        assert_eq!(sc_del.ids, Some(vec![101, 102]));
-
-        // SEND_GIFT combo fields
-        let gift_combo = json!({
-            "cmd": "SEND_GIFT",
-            "data": {
-                "uid": 55,
-                "uname": "送礼人",
-                "giftName": "牛哇牛哇",
-                "num": 3,
-                "coin_type": "gold",
-                "total_coin": 300,
-                "batch_combo_id": "combo:55:1",
-                "combo_stay_time": 4
-            }
-        });
-        let ev_g = parse_bili_cmd_json("SEND_GIFT", &gift_combo, 21465419, "主播A").unwrap();
-        assert_eq!(ev_g.kind, "gift");
-        assert_eq!(ev_g.num, Some(3));
-        assert_eq!(ev_g.batch_combo_id.as_deref(), Some("combo:55:1"));
-        assert_eq!(ev_g.combo_stay_time, 4);
-
-        // Protobuf raw enrichment adds pb_decoded
-        let iw_msg = EventInteractWord {
-            uid: 9918273,
-            username: "老粉丁".to_string(),
-            msg_type: 4,
-            medal: Some(EventInteractMedal {
-                level: 18,
-                name: "星光".to_string(),
-                ..Default::default()
-            }),
-            timestamp: 1795219205,
-            timestamp_ms: 1795229205123, // boosted priority score must be ignored
-            trigger_time: 1_795_219_205_123_000_000,
-            guard_type: 3,
-            ..Default::default()
-        };
-        let raw_pb = json!({
-            "cmd": "INTERACT_WORD_V2",
-            "data": { "pb": BASE64_STANDARD.encode(iw_msg.encode_to_vec()) }
-        });
-        let enriched = enrich_raw_json_with_pb_decoded(&raw_pb);
-        assert_eq!(enriched["data"]["pb_decoded"]["uid"], 9918273);
-        assert_eq!(enriched["data"]["pb_decoded"]["username"], "老粉丁");
-        assert_eq!(enriched["data"]["pb_decoded"]["medal"]["name"], "星光");
-
-        // msg_type == 4 maps independently to special_follow and uses trigger_time over boosted score
-        let ev_special_follow =
-            parse_bili_cmd_json("INTERACT_WORD_V2", &raw_pb, 21465419, "主播A").unwrap();
-        assert_eq!(ev_special_follow.kind, "special_follow");
-        assert_eq!(ev_special_follow.msg_type, Some(4));
-        assert_eq!(ev_special_follow.timestamp, 1795219205123);
-        assert_eq!(ev_special_follow.guard_level, Some(3));
-
-        // Unmapped command returns None from standard parser
-        assert!(
-            parse_bili_cmd_json(
-                "ONLINE_RANK_COUNT",
-                &json!({"cmd": "ONLINE_RANK_COUNT", "data": {"count": 12}}),
-                21465419,
-                "主播A",
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn test_danmu_dm_type_emoticon_inline_emots_and_send_gift_v2() {
-        let sticker_danmu = json!({
-            "cmd": "DANMU_MSG",
-            "info": [
-                [0, 1, 25, 16777215, 1795108929275u64, 0, 0, "", 0, 0, 0, "", 1, {
-                    "url": "http://i0.hdslb.com/bfs/garb/sticker.png"
-                }, "{}", {}],
-                "[薇Steria表情包_打call]",
-                [20395885, "可爱笨蛋布布居", 0],
-                [31, "薇她命", "薇Steria", 22924075]
-            ]
-        });
-        let ev1 = parse_bili_cmd_json("DANMU_MSG", &sticker_danmu, 22924075, "薇Steria").unwrap();
-        assert_eq!(ev1.dm_type, Some(1));
-        assert_eq!(
-            ev1.emoticon.as_deref(),
-            Some("https://i0.hdslb.com/bfs/garb/sticker.png")
-        );
-
-        let pb_item = EventGiftItem {
-            gift_id: 31036,
-            gift_name: "冰阔落".to_string(),
-            num: 2,
-            price: 5000,
-            total_coin: 10000,
-            coin_type: "gold".to_string(),
-            batch_combo_id: "pb-combo-99".to_string(),
-            combo_stay_time: 6,
-            timestamp: 1795219208,
-            ..Default::default()
-        };
-        let pb_gift = EventSendGift {
-            uid: 666888,
-            uname: "盲盒大佬".to_string(),
-            face: "http://i0.hdslb.com/bfs/face/boss.jpg".to_string(),
-            guard_level: 2,
-            medal_info: Some(EventGiftMedal {
-                ruid: 22924075,
-                level: 25,
-                name: "薇她命".to_string(),
-                is_lighted: Some(true),
-                ..Default::default()
-            }),
-            gift_items: vec![pb_item],
-            ..Default::default()
-        };
-        let pb_payload = json!({
-            "cmd": "SEND_GIFT_V2",
-            "data": { "pb": BASE64_STANDARD.encode(pb_gift.encode_to_vec()) }
-        });
-        let ev_pb = parse_bili_cmd_json("SEND_GIFT_V2", &pb_payload, 22924075, "薇Steria").unwrap();
-        assert_eq!(ev_pb.kind, "gift");
-        assert_eq!(ev_pb.num, Some(2));
-        assert_eq!(ev_pb.price, 10000);
-        assert_eq!(ev_pb.medal_name.as_deref(), Some("薇她命"));
-        assert_eq!(ev_pb.medal_level, Some(25));
-        assert_eq!(ev_pb.guard_level, Some(2));
-        assert_eq!(ev_pb.batch_combo_id.as_deref(), Some("pb-combo-99"));
-        assert_eq!(ev_pb.combo_stay_time, 6);
-        assert_eq!(ev_pb.timestamp, 1795219208000);
-
+    fn test_danmu_parsing_and_dm_v2_enrichment() {
+        let ctx = test_ctx();
         let dm_pb = EventDm {
-            content: "测试[dog]弹幕".to_string(),
-            ctime: 1795219210123,
-            dm_type: 0,
+            content: "pb fallback".to_string(),
+            color: 16777215,
+            fontsize: 25,
+            ctime: 1734500000000,
             emoticons: [(
                 "[dog]".to_string(),
                 EventDmEmoticon {
-                    url: "http://i0.hdslb.com/bfs/emote/dog.png".to_string(),
+                    url: "http://i0.hdslb.com/dog.png".to_string(),
                     ..Default::default()
                 },
             )]
             .into_iter()
             .collect(),
             user: Some(EventDmUser {
-                uid: 777,
-                name: "弹幕PB用户".to_string(),
-                face: "http://i0.hdslb.com/bfs/face/dm.jpg".to_string(),
-                medal: Some(EventDmMedal {
-                    level: 12,
-                    name: "星光".to_string(),
-                    ..Default::default()
-                }),
+                uid: 42,
+                name: "PBUser".to_string(),
+                face: "http://i0.hdslb.com/face.jpg".to_string(),
+                ..Default::default()
+            }),
+            reply: Some(EventDmReply {
+                show_reply: true,
+                reply_mid: 99,
+                reply_uname: "被回复者".to_string(),
                 ..Default::default()
             }),
             ..Default::default()
         };
-        let dm_pb_payload = json!({
+        let payload = json!({
             "cmd": "DANMU_MSG",
-            "dm_v2": BASE64_STANDARD.encode(dm_pb.encode_to_vec())
+            "dm_v2": BASE64_STANDARD.encode(dm_pb.encode_to_vec()),
+            "info": [
+                [0, 1, 25, 16777215, 1734500000123_u64, 0, 0, "", 0, 0, 0, "", 0, "{}", "", {
+                    "user": {
+                        "uid": 42,
+                        "base": { "name": "完整昵称", "face": "http://i0.hdslb.com/u.jpg" }
+                    }
+                }],
+                "你好 [dog]",
+                [42, "完**", 1],
+                [20, "牌子", "主播A", 21465419, 0, "", 0, 0, 0, 0, 3, 1, 10001],
+                [], [], [], 3
+            ]
         });
-        let ev_dm = parse_bili_cmd_json("DANMU_MSG", &dm_pb_payload, 22924075, "薇Steria").unwrap();
-        assert_eq!(ev_dm.kind, "chat");
-        assert_eq!(ev_dm.uid, 777);
-        assert_eq!(ev_dm.uname, "弹幕PB用户");
-        assert_eq!(ev_dm.timestamp, 1795219210123);
-        assert_eq!(ev_dm.medal_name.as_deref(), Some("星光"));
-        assert_eq!(ev_dm.medal_level, Some(12));
-        assert_eq!(
-            ev_dm
-                .emots
-                .as_ref()
-                .and_then(|m| m.get("[dog]"))
-                .map(String::as_str),
-            Some("https://i0.hdslb.com/bfs/emote/dog.png")
-        );
+
+        let env = parse_bili_cmd_json("DANMU_MSG", &payload, &ctx).unwrap();
+        match env.event {
+            BiliEvent::Danmu(d) => {
+                assert_eq!(d.user.uid, 42);
+                assert_eq!(d.user.uname, "完整昵称");
+                assert_eq!(d.user.face.as_deref(), Some("https://i0.hdslb.com/u.jpg"));
+                assert_eq!(d.user.guard_level, Some(GuardLevel::Captain));
+                assert!(d.is_admin);
+                assert_eq!(d.content, "你好 [dog]");
+                assert_eq!(d.color, Some(16777215));
+                assert_eq!(d.fontsize, Some(25));
+                assert_eq!(
+                    d.emots.get("[dog]").map(String::as_str),
+                    Some("https://i0.hdslb.com/dog.png")
+                );
+                assert_eq!(d.reply_mid, Some(99));
+                assert_eq!(d.reply_uname.as_deref(), Some("被回复者"));
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
     }
 
     #[test]
-    fn test_interact_word_v2_semantic_mapping_and_uinfo() {
-        let expected = [
-            (1u32, "enter"),
-            (2u32, "follow"),
-            (3u32, "share"),
-            (4u32, "special_follow"),
-            (5u32, "mutual_follow"),
-        ];
+    fn test_castle_gift_v2_preserves_id_blind_box_and_media() {
+        let ctx = test_ctx();
+        let pb_gift = EventSendGift {
+            uid: 888,
+            uname: "欧皇".to_string(),
+            face: "http://i0.hdslb.com/rich.jpg".to_string(),
+            blind_gift: Some(EventBlindGift {
+                blind_gift_config_id: 101,
+                original_gift_id: 32251,
+                original_gift_name: "心动盲盒".to_string(),
+                original_gift_price: 15000,
+                ..Default::default()
+            }),
+            gift_items: vec![EventGiftItem {
+                gift_id: 32609,
+                gift_name: "浪漫城堡".to_string(),
+                num: 1,
+                price: 2233000,
+                total_coin: 2233000,
+                coin_type: "gold".to_string(),
+                tid: "tid-1".to_string(),
+                timestamp: 1734500000,
+                batch_combo_id: "combo-1".to_string(),
+                combo_stay_time: 10,
+                gift_info: Some(EventGiftInfo {
+                    img_basic: "http://s1.hdslb.com/castle.png".to_string(),
+                    effect_id: Some(777),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let payload = json!({
+            "cmd": "SEND_GIFT_V2",
+            "data": { "pb": BASE64_STANDARD.encode(pb_gift.encode_to_vec()) }
+        });
 
-        for (msg_type, expected_kind) in expected {
-            let uid = 5000 + u64::from(msg_type);
-            let face_url = format!("http://i0.hdslb.com/bfs/face/{}.jpg", uid);
-            let uinfo = EventUserInfo {
-                uid,
+        let env = parse_bili_cmd_json("SEND_GIFT_V2", &payload, &ctx).unwrap();
+        assert_eq!(env.timestamp_ms, 1734500000000);
+        match env.event {
+            BiliEvent::Gift(g) => {
+                assert_eq!(g.gift_id, Some(32609));
+                assert_eq!(g.gift_name, "浪漫城堡");
+                assert_eq!(g.num, 1);
+                assert_eq!(g.coin_type, CoinType::Gold);
+                assert_eq!(g.total_coin, 2233000);
+                assert!(g.is_paid());
+                assert_eq!(g.tid.as_deref(), Some("tid-1"));
+                let blind = g.blind_gift.expect("blind_gift preserved");
+                assert_eq!(blind.original_gift_name, "心动盲盒");
+                assert_eq!(blind.original_gift_price, 15000);
+                let media = g.media.expect("media preserved");
+                assert_eq!(
+                    media.img_basic.as_deref(),
+                    Some("https://s1.hdslb.com/castle.png")
+                );
+                assert_eq!(media.effect_id, Some(777));
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_superchat_preserves_id_and_end_time() {
+        let ctx = test_ctx();
+        let sc = json!({
+            "cmd": "SUPER_CHAT_MESSAGE",
+            "data": {
+                "id": 987654,
+                "uid": 55,
+                "price": 30,
+                "message": "加油",
+                "start_time": 1700000000,
+                "end_time": 1700000060,
+                "user_info": { "uname": "SC用户", "face": "http://i0.hdslb.com/sc.jpg" }
+            }
+        });
+        let env = parse_bili_cmd_json("SUPER_CHAT_MESSAGE", &sc, &ctx).unwrap();
+        match env.event {
+            BiliEvent::SuperChat(s) => {
+                assert_eq!(s.id, Some(987654));
+                assert_eq!(s.price_cny, 30);
+                assert_eq!(s.price_gold, 30000);
+                assert_eq!(s.start_time, Some(1700000000));
+                assert_eq!(s.end_time, Some(1700000060));
+                assert_eq!(s.user.uname, "SC用户");
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_cross_room_medal_guard_does_not_leak_in_single_pass() {
+        let ctx = test_ctx();
+        let iw = EventInteractWord {
+            uid: 123,
+            username: "跨房舰长".to_string(),
+            msg_type: 1,
+            timestamp: 1734500000,
+            score: 9999999999999,
+            medal: Some(EventInteractMedal {
+                ruid: 99999,
+                room_id: 88888,
+                name: "别房牌".to_string(),
+                level: 22,
+                guard_level: 3,
+                ..Default::default()
+            }),
+            uinfo: Some(EventUserInfo {
+                uid: 123,
                 base: Some(EventUserBase {
-                    name: format!("观众{}", msg_type),
-                    face: face_url,
+                    name: "跨房舰长".to_string(),
+                    ..Default::default()
+                }),
+                medal: Some(EventUserMedal {
+                    ruid: 99999,
+                    name: "别房牌".to_string(),
+                    level: 22,
+                    guard_level: 3,
                     ..Default::default()
                 }),
                 guard: Some(EventGuard {
@@ -2238,557 +2227,106 @@ mod tests {
                     ..Default::default()
                 }),
                 ..Default::default()
-            };
-            let pb = EventInteractWord {
-                uid: 0,
-                username: String::new(),
-                msg_type,
-                medal: Some(EventInteractMedal {
-                    level: 10 + msg_type,
-                    name: "星光".to_string(),
-                    ..Default::default()
-                }),
-                uinfo: Some(uinfo),
-                ..Default::default()
-            };
-            let payload = json!({
-                "cmd": "INTERACT_WORD_V2",
-                "data": { "pb": BASE64_STANDARD.encode(pb.encode_to_vec()) }
-            });
-            let ev = parse_bili_cmd_json("INTERACT_WORD_V2", &payload, 21465419, "主播A").unwrap();
-            assert_eq!(ev.kind, expected_kind);
-            assert_eq!(ev.msg_type, Some(msg_type));
-            assert_eq!(ev.uid, uid);
-            assert_eq!(ev.uname, format!("观众{}", msg_type));
-            assert_eq!(
-                ev.face.as_deref(),
-                Some(format!("https://i0.hdslb.com/bfs/face/{}.jpg", uid).as_str())
-            );
-            assert_eq!(ev.medal_name.as_deref(), Some("星光"));
-            assert_eq!(ev.medal_level, Some(10 + msg_type));
-            assert_eq!(ev.guard_level, Some(3));
+            }),
+            ..Default::default()
+        };
+        let payload = json!({
+            "cmd": "INTERACT_WORD_V2",
+            "data": { "pb": BASE64_STANDARD.encode(iw.encode_to_vec()) }
+        });
+        let env = parse_bili_cmd_json("INTERACT_WORD_V2", &payload, &ctx).unwrap();
+        match env.event {
+            BiliEvent::Interact {
+                user,
+                interact_type,
+            } => {
+                assert_eq!(interact_type, InteractType::Enter);
+                assert_eq!(user.guard_level, None);
+                assert_eq!(user.medal.as_ref().unwrap().room_id, Some(88888));
+            }
+            other => panic!("unexpected event: {:?}", other),
         }
     }
 
     #[test]
-    fn test_decode_real_captured_pb_packets() {
-        use crate::pb::decode_online_rank;
+    fn test_event_normalizer_seq_avatar_and_guard_dedup() {
+        let ctx = test_ctx();
+        let mut norm = EventNormalizer::new(16);
 
-        // Real INTERACT_WORD_V2 capture with medal + v2 hex colors (tag 18 is "#FFFFFF") + relation_tail
-        let iw_b64 = "CIXKg4wBEg3oi6boib7phZLkuLZfIgEBKAEwmpmatwc4j8CG2AZAwPzk8p80SisI87yE6gQQBxoG546J5Y+LIJ739QIowIGDBjDAgYMGOMCBgwZgwPb0CmhQYgB42/+/9s/phPUYmgEAsgHOAQiFyoOMARJbCg3oi6boib7phZLkuLZfEkpodHRwczovL2kxLmhkc2xiLmNvbS9iZnMvZmFjZS9lMWE4ZTI0ZmZjNmFhMTc0NjA3YWY2OWMxODVlMzQ2MWE3NTg0MjA5LmpwZxpjCgbnjonlj4sQBxjAgYMGIMCBgwYowIGDBjCe9/UCOPLBGVDzvITqBGBQegkjOTE5Mjk4Q0OCAQkjOTE5Mjk4Q0OKAQkjOTE5Mjk4Q0OSAQcjRkZGRkZGmgEJIzkxOTI5OEU2IgIIHDIAugF5CkpodHRwczovL2kwLmhkc2xiLmNvbS9iZnMvbGl2ZS9iOWRlNWQ1MTAxMjVjNmYxNGNkNjgzOTFkNWE0ODc4ZmUxNjM1NmIzLnBuZxIpVEHluLjnnIvkvaDnmoTnm7Tmkq3vvIzkvYbov5jmsqHmnInlhbPms6gYAcIBAA==";
-        let iw_payload = json!({
-            "cmd": "INTERACT_WORD_V2",
-            "data": { "pb": iw_b64 }
-        });
-        let ev_iw =
-            parse_bili_cmd_json("INTERACT_WORD_V2", &iw_payload, 1994820762, "主播").unwrap();
-        assert_eq!(ev_iw.kind, "enter");
-        assert_eq!(ev_iw.uid, 293659909);
-        assert_eq!(ev_iw.uname, "苦艾酒丶_");
-        assert_eq!(ev_iw.medal_name.as_deref(), Some("玉友"));
-        assert_eq!(ev_iw.medal_level, Some(7));
-        assert_eq!(ev_iw.timestamp, 1795268622874);
-
-        // Real INTERACT_WORD_V2 capture where tag 8 (`timestamp_ms`/priority score = 1795489911498)
-        // is +10,019s ahead of the real `trigger_time` (1795479891337195194) and `timestamp` (1795479892).
-        let boosted_iw_b64 = "CKC/+fEDEhjoh7TmlazkvKDlpYfmipfljovnjos0ODYiAgMBKAEwpq+9DjjUspPYBkDKpafcoDRKMwjal4D27cOaBhAEGgnlsI/mnpXpsrggjq3yAiiOrfICMI6t8gI4jq3yAkABYKavvQ5oE2IAeLrdiqSs7rT1GJoBALIB4QEIoL/58QMSZgoY6Ie05pWs5Lyg5aWH5oqX5Y6L546LNDg2EkpodHRwczovL2kxLmhkc2xiLmNvbS9iZnMvZmFjZS80YWNmZTM1OTcxYzYxOGY0MzVkZjAxOTRmYjM2ZGQzMjJiYWZhMmY1LmpwZxprCgnlsI/mnpXpsrgQBBiOrfICII6t8gIojq3yAjCOrfICOKicSEgBUNqXgPbtw5oGYBN6CSM1NzYyQTc5OYIBCSM1NzYyQTc5OYoBCSM1NzYyQTc5OZIBByNGRkZGRkaaAQkjNTc2MkE3RTYiAggfMgC6AXYKSmh0dHBzOi8vaTAuaGRzbGIuY29tL2Jmcy9saXZlL2EwNGEwYmVmZGJiMWVjNThjYjFmMDBiZGIzMDA2NzIwMWVhN2I2MTUucG5nEibov5HmnJ/mipXlloLov4fvvIzlpJrlpJrkuI5UQeS6kuWKqOWQpxgCwgEA";
-        let ev_boosted = parse_bili_cmd_json(
-            "INTERACT_WORD_V2",
-            &json!({"cmd": "INTERACT_WORD_V2", "data": {"pb": boosted_iw_b64}}),
-            21465419,
-            "主播",
-        )
-        .unwrap();
-        assert_eq!(ev_boosted.kind, "enter");
-        assert_eq!(ev_boosted.uname, "致敬传奇抗压王486");
-        assert_eq!(ev_boosted.timestamp, 1_795_479_891_337);
-
-        // Fallback to `timestamp` (seconds) when `trigger_time` is absent, still ignoring boosted `timestamp_ms`.
-        let fallback_pb = EventInteractWord {
-            uid: 123,
-            username: "测试观众".to_string(),
-            msg_type: 1,
-            timestamp: 1_795_479_892,
-            timestamp_ms: 1_795_499_999_999,
-            trigger_time: 0,
-            ..Default::default()
-        };
-        let ev_fallback = parse_bili_cmd_json(
-            "INTERACT_WORD_V2",
-            &json!({"cmd": "INTERACT_WORD_V2", "data": {"pb": BASE64_STANDARD.encode(fallback_pb.encode_to_vec())}}),
-            21465419,
-            "主播",
-        )
-        .unwrap();
-        assert_eq!(ev_fallback.timestamp, 1_795_479_892_000);
-
-        // INTERACT_WORD JSON v1 also uses trigger_time/timestamp rather than score
-        let ev_v1 = parse_bili_cmd_json(
-            "INTERACT_WORD",
-            &json!({
-                "cmd": "INTERACT_WORD",
-                "data": {
-                    "uid": 123,
-                    "uname": "JSON观众",
-                    "msg_type": 1,
-                    "timestamp": 1_795_479_892u64,
-                    "trigger_time": 1_795_479_891_555_000_000u64,
-                    "score": 1_795_499_999_999u64
-                }
-            }),
-            21465419,
-            "主播",
-        )
-        .unwrap();
-        assert_eq!(ev_v1.timestamp, 1_795_479_891_555);
-
-        // Real SEND_GIFT_V2 capture with blind_gift, 2 gift_items, gift medal, and sender_uinfo (tag 18 string)
-        let sg_b64 = "CIa9+sABEgtIZW5jeea4hee8mBpKaHR0cHM6Ly9pMS5oZHNsYi5jb20vYmZzL2ZhY2UvOGE4N2RjMmUxZjZjMTJkY2YxN2IxZTMwMWRmYTEzYmY2OGJhODAyNC5qcGdCKAjrvv4JKDUyB+WWj2/nsbM4i8L9B0CLwv0HSISh/wdQ1ND/B1gBYAFKIAiLARD7+wEaDOW/g+WKqOebsuebkioG54iG5Ye6MJh1UuwECP76ARIJ5qOJ6Iqx57OWGAYgAiioRjCoRjiQvwVCBGdvbGRKEzQ4NDE2MDg4NDA4OTIwMDU4ODhQy+mG2AZYAWIkYmNmYWRkZGEtNTU1NC00ZWNiLWI5NDMtNWY4OWViNGQ2OWEzaApw8KUDeAiFAQAAgD+IAQGSAQbmipXlloLAAbHeEeoBGAoN5rSb5biMUm9zZXR0ZRCEl4CS+e/KBooC0QEIhJeAkvnvygYSxQEKDea0m+W4jFJvc2V0dGUSSmh0dHBzOi8vaTIuaGRzbGIuY29tL2Jmcy9mYWNlLzQ3ZjI3Nzk3NzA0NzQ5MTI4ZmI1OTI1NzhlNjljZjk2MjBjNWU0ZjMuanBnMlsKDea0m+W4jFJvc2V0dGUSSmh0dHBzOi8vaTIuaGRzbGIuY29tL2Jmcy9mYWNlLzQ3ZjI3Nzk3NzA0NzQ5MTI4ZmI1OTI1NzhlNjljZjk2MjBjNWU0ZjMuanBnOgsg////////////AZICAhACmgLlAQpKaHR0cHM6Ly9zMS5oZHNsYi5jb20vYmZzL2xpdmUvYjU1NTY4MmFmNDE1NTFjMjhmOGFkMTlkYzVjNGVkODc5NDNjODRmNC5wbmcSS2h0dHBzOi8vaTAuaGRzbGIuY29tL2Jmcy9saXZlLzNkZmI3NTMwNjVjOTY3NjUzZGMzNWJlMWRmODUzMjIxODhhODg2MjUud2VicCpKaHR0cHM6Ly9pMC5oZHNsYi5jb20vYmZzL2xpdmUvOTc2NTJhNzI0YzYxMGIzZTdkZjJmNDlhNGZjODI3NjlhNGIwYzA2Mi5naWagAqhGqgICCAJS7wQIgPsBEgzniLHlv4PmirHmnpUYBCACKIB9MIB9OODUA0IEZ29sZEoTNDg0MTYwODg0MDg5MjAwNTg4OVDL6YbYBlgBYiQyN2JhZDU1Yi1jYTE4LTQwNDEtOWRmNi03OTRmNWNiMjc2NTloCnCA9AN4CIUBAACAP4gBAZIBBuaKleWWgsABld8R6gEYCg3mtJvluIxSb3NldHRlEISXgJL578oGigLRAQiEl4CS+e/KBhLFAQoN5rSb5biMUm9zZXR0ZRJKaHR0cHM6Ly9pMi5oZHNsYi5jb20vYmZzL2ZhY2UvNDdmMjc3OTc3MDQ3NDkxMjhmYjU5MjU3OGU2OWNmOTYyMGM1ZTRmMy5qcGcyWwoN5rSb5biMUm9zZXR0ZRJKaHR0cHM6Ly9pMi5oZHNsYi5jb20vYmZzL2ZhY2UvNDdmMjc3OTc3MDQ3NDkxMjhmYjU5MjU3OGU2OWNmOTYyMGM1ZTRmMy5qcGc6CyD///////////8BkgICEAKaAuUBCkpodHRwczovL3MxLmhkc2xiLmNvbS9iZnMvbGl2ZS84MjQ3MTRjODMwOTY2ZDdiZWMzODFlMzVlZjgwOGIxZjQ3OGUyMWVlLnBuZxJLaHR0cHM6Ly9pMC5oZHNsYi5jb20vYmZzL2xpdmUvMzJjOGVlNDI1NjY1MDE4MjJkOGVjYzY4YjMzY2QyYzY0OTM3MjY2YS53ZWJwKkpodHRwczovL2kwLmhkc2xiLmNvbS9iZnMvbGl2ZS9hZTgwZDgwZWE3NThmZjA4ZmI0ZTJjNDIyNmFiN2I1MDExYjcyOGE2LmdpZqACgH2qAgIIAlgBagIIM3r9AgiGvfrAARLBAQoLSGVuY3nmuIXnvJgSSmh0dHBzOi8vaTEuaGRzbGIuY29tL2Jmcy9mYWNlLzhhODdkYzJlMWY2YzEyZGNmMTdiMWUzMDFkZmExM2JmNjhiYTgwMjQuanBnMlkKC0hlbmN55riF57yYEkpodHRwczovL2kxLmhkc2xiLmNvbS9iZnMvZmFjZS84YTg3ZGMyZTFmNmMxMmRjZjE3YjFlMzAxZGZhMTNiZjY4YmE4MDI0LmpwZzoLIP///////////wEasAEKB+WWj2/nsbMQNRiLwv0HIISh/wco1ND/BzCLwv0HSAFQ677+CVgBYILpvQNqSmh0dHBzOi8vaTAuaGRzbGIuY29tL2Jmcy9saXZlL2JmNGY1ZWE0YjU0Y2E3YmIzNThkZWM0ZTZjNGFmY2MzMDBjMTJlYjkucG5negkjRUM0RjZFOTmCAQkjRUM0RjZFOTmKAQcjRjE4MDg3kgEHI0ZGRkZGRpoBCSNFQzRGNkVFNg==";
-        let sg_payload = json!({
-            "cmd": "SEND_GIFT_V2",
-            "data": { "pb": sg_b64 }
-        });
-        let sg_events = parse_bili_cmd_events("SEND_GIFT_V2", &sg_payload, 21465419, "洛希Rosette");
-        assert_eq!(sg_events.len(), 2);
-        assert_eq!(sg_events[0].uid, 404659846);
-        assert_eq!(sg_events[0].uname, "Hency清缘");
-        assert_eq!(sg_events[0].medal_name.as_deref(), Some("喏o米"));
-        assert_eq!(sg_events[0].medal_level, Some(53));
-        assert_eq!(sg_events[0].guard_level, Some(1));
-        assert_eq!(sg_events[0].content, "棉花糖 x6");
-        assert_eq!(sg_events[0].price, 90000);
-        assert_eq!(sg_events[1].content, "爱心抱枕 x4");
-        assert_eq!(sg_events[1].price, 60000);
-
-        // Real ONLINE_RANK_V3 capture
-        let or_b64 = "CgtvbmxpbmVfcmFuaxqTAwj5tOPIBhJKaHR0cHM6Ly9pMC5oZHNsYi5jb20vYmZzL2ZhY2UvNzNhZWUyZTE1MTA0YzVjMmY0NjI2YjE2ZjdhMDlkMDY3OTVjMTFlNC5qcGcaAjExIgzljYPpnaLnmb7mgKcoAUKqAgj5tOPIBhKfAgoM5Y2D6Z2i55m+5oCnEkpodHRwczovL2kwLmhkc2xiLmNvbS9iZnMvZmFjZS83M2FlZTJlMTUxMDRjNWMyZjQ2MjZiMTZmN2EwOWQwNjc5NWMxMWU0LmpwZypaCgzljYPpnaLnmb7mgKcSSmh0dHBzOi8vaTAuaGRzbGIuY29tL2Jmcy9mYWNlLzczYWVlMmUxNTEwNGM1YzJmNDYyNmIxNmY3YTA5ZDA2Nzk1YzExZTQuanBnMloKDOWNg+mdoueZvuaApxJKaHR0cHM6Ly9pMC5oZHNsYi5jb20vYmZzL2ZhY2UvNzNhZWUyZTE1MTA0YzVjMmY0NjI2YjE2ZjdhMDlkMDY3OTVjMTFlNC5qcGc6CyD///////////8BMgAazQMI8ajdAxJKaHR0cHM6Ly9pMS5oZHNsYi5jb20vYmZzL2ZhY2UvZTdmNjBlMWQ3MzI2ZjQ4MzkwZmZmODI3OGIxZjZmMDMyM2MwYTg5OC5qcGcaAjEwIhvmiJHlpoLkvZXojrflj5blpKfph4/noazluIEoAkLWAgjxqN0DEswCChvmiJHlpoLkvZXojrflj5blpKfph4/noazluIESSmh0dHBzOi8vaTEuaGRzbGIuY29tL2Jmcy9mYWNlL2U3ZjYwZTFkNzMyNmY0ODM5MGZmZjgyNzhiMWY2ZjAzMjNjMGE4OTguanBnKmkKG+aIkeWmguS9leiOt+WPluWkp+mHj+ehrOW4gRJKaHR0cHM6Ly9pMS5oZHNsYi5jb20vYmZzL2ZhY2UvZTdmNjBlMWQ3MzI2ZjQ4MzkwZmZmODI3OGIxZjZmMDMyM2MwYTg5OC5qcGcyaQob5oiR5aaC5L2V6I635Y+W5aSn6YeP56Gs5biBEkpodHRwczovL2kxLmhkc2xiLmNvbS9iZnMvZmFjZS9lN2Y2MGUxZDczMjZmNDgzOTBmZmY4Mjc4YjFmNmYwMzIzYzBhODk4LmpwZzoLIP///////////wEyABqQAwjjx/YWEkpodHRwczovL2kxLmhkc2xiLmNvbS9iZnMvZmFjZS9iZTViMGZiYTg4MzI0ZjE2MmI2ZjRiMjQ4M2Y4OTAzM2NkMzMxZDg1LmpwZxoBMyIM6YaJ6Iie6Z2S5rOTKANCqQII48f2FhKfAgoM6YaJ6Iie6Z2S5rOTEkpodHRwczovL2kxLmhkc2xiLmNvbS9iZnMvZmFjZS9iZTViMGZiYTg4MzI0ZjE2MmI2ZjRiMjQ4M2Y4OTAzM2NkMzMxZDg1LmpwZypaCgzphonoiJ7pnZLms5MSSmh0dHBzOi8vaTEuaGRzbGIuY29tL2Jmcy9mYWNlL2JlNWIwZmJhODgzMjRmMTYyYjZmNGIyNDgzZjg5MDMzY2QzMzFkODUuanBnMloKDOmGieiInumdkuazkxJKaHR0cHM6Ly9pMS5oZHNsYi5jb20vYmZzL2ZhY2UvYmU1YjBmYmE4ODMyNGYxNjJiNmY0YjI0ODNmODkwMzNjZDMzMWQ4NS5qcGc6CyD///////////8BMgAakAMIs9WMBRJKaHR0cHM6Ly9pMC5oZHNsYi5jb20vYmZzL2ZhY2UvMTFhNTQxODBjYTk4MWFiZjhiMGVkOTlmOWQ5NGIwOTI0MGIyMDlkNC5qcGcaATIiDOWupOWGhemfreiPnCgEQqkCCLPVjAUSnwIKDOWupOWGhemfreiPnBJKaHR0cHM6Ly9pMC5oZHNsYi5jb20vYmZzL2ZhY2UvMTFhNTQxODBjYTk4MWFiZjhiMGVkOTlmOWQ5NGIwOTI0MGIyMDlkNC5qcGcqWgoM5a6k5YaF6Z+t6I+cEkpodHRwczovL2kwLmhkc2xiLmNvbS9iZnMvZmFjZS8xMWE1NDE4MGNhOTgxYWJmOGIwZWQ5OWY5ZDk0YjA5MjQwYjIwOWQ0LmpwZzJaCgzlrqTlhoXpn63oj5wSSmh0dHBzOi8vaTAuaGRzbGIuY29tL2Jmcy9mYWNlLzExYTU0MTgwY2E5ODFhYmY4YjBlZDk5ZjlkOTRiMDkyNDBiMjA5ZDQuanBnOgsg////////////ATIAGv4CCJajbBJJaHR0cDovL2kyLmhkc2xiLmNvbS9iZnMvZmFjZS82OGY4MGVkZTYyNzM0MWNjMTZiNjAyMjRiMjUxMDQ3ZjQxNGM3MDU1LmpwZxoBMSIJ57+M5Y6f54K5KAVCnAIIlqNsEpMCCgnnv4zljp/ngrkSSWh0dHA6Ly9pMi5oZHNsYi5jb20vYmZzL2ZhY2UvNjhmODBlZGU2MjczNDFjYzE2YjYwMjI0YjI1MTA0N2Y0MTRjNzA1NS5qcGcqVgoJ57+M5Y6f54K5EklodHRwOi8vaTIuaGRzbGIuY29tL2Jmcy9mYWNlLzY4ZjgwZWRlNjI3MzQxY2MxNmI2MDIyNGIyNTEwNDdmNDE0YzcwNTUuanBnMlYKCee/jOWOn+eCuRJJaHR0cDovL2kyLmhkc2xiLmNvbS9iZnMvZmFjZS82OGY4MGVkZTYyNzM0MWNjMTZiNjAyMjRiMjUxMDQ3ZjQxNGM3MDU1LmpwZzoLIP///////////wEyABqWAwjJ9JePBxJKaHR0cHM6Ly9pMi5oZHNsYi5jb20vYmZzL2ZhY2UvZDY2ZTU0ZDdmN2Y1MjRhMTc3Yjg4Zjg2YWMyNGFkMjgwZTY3ODJmZi5qcGcaATEiDeaYn+iIsOmVvy00MTYoBkKtAgjJ9JePBxKiAgoN5pif6Iiw6ZW/LTQxNhJKaHR0cHM6Ly9pMi5oZHNsYi5jb20vYmZzL2ZhY2UvZDY2ZTU0ZDdmN2Y1MjRhMTc3Yjg4Zjg2YWMyNGFkMjgwZTY3ODJmZi5qcGcqWwoN5pif6Iiw6ZW/LTQxNhJKaHR0cHM6Ly9pMi5oZHNsYi5jb20vYmZzL2ZhY2UvZDY2ZTU0ZDdmN2Y1MjRhMTc3Yjg4Zjg2YWMyNGFkMjgwZTY3ODJmZi5qcGcyWwoN5pif6Iiw6ZW/LTQxNhJKaHR0cHM6Ly9pMi5oZHNsYi5jb20vYmZzL2ZhY2UvZDY2ZTU0ZDdmN2Y1MjRhMTc3Yjg4Zjg2YWMyNGFkMjgwZTY3ODJmZi5qcGc6CyD///////////8BMgAangMIlbPV+AQSSmh0dHBzOi8vaTIuaGRzbGIuY29tL2Jmcy9mYWNlLzNkNTAyYmQ3YzFjODFjYmZlMDAxZGVlMmVhMWMwYWRkZWRlNmI1MDIuanBnGgExIg9FcnJpbmdEZWdyZWU4NTIoB0KzAgiVs9X4BBKoAgoPRXJyaW5nRGVncmVlODUyEkpodHRwczovL2kyLmhkc2xiLmNvbS9iZnMvZmFjZS8zZDUwMmJkN2MxYzgxY2JmZTAwMWRlZTJlYTFjMGFkZGVkZTZiNTAyLmpwZypdCg9FcnJpbmdEZWdyZWU4NTISSmh0dHBzOi8vaTIuaGRzbGIuY29tL2Jmcy9mYWNlLzNkNTAyYmQ3YzFjODFjYmZlMDAxZGVlMmVhMWMwYWRkZWRlNmI1MDIuanBnMl0KD0VycmluZ0RlZ3JlZTg1MhJKaHR0cHM6Ly9pMi5oZHNsYi5jb20vYmZzL2ZhY2UvM2Q1MDJiZDdjMWM4MWNiZmUwMDFkZWUyZWExYzBhZGRlZGU2YjUwMi5qcGc6CyD///////////8BMgA=";
-        let or_bytes = BASE64_STANDARD.decode(or_b64).unwrap();
-        let rank = decode_online_rank(&or_bytes).unwrap();
-        assert_eq!(rank.rank_type, "online_rank");
-        assert!(!rank.online_list.is_empty());
-        assert_eq!(rank.online_list[0].uname, "千面百性");
-    }
-
-    #[test]
-    fn test_http_response_parsers_and_room_meta_cmd() {
-        assert_eq!(
-            parse_master_info_uname(&json!({"code": 0, "data": {"info": {"uname": "  主播甲 "}}})),
-            Some("主播甲".to_string())
-        );
-        assert_eq!(parse_master_info_uname(&json!({"code": -1})), None);
-
-        let by_room = parse_get_info_by_room_json(
-            &json!({
-                "code": 0,
-                "data": {
-                    "room_info": {
-                        "room_id": 21465419,
-                        "short_id": 512,
-                        "uid": 88,
-                        "live_status": 1,
-                        "live_start_time": 1795219200,
-                        "title": "杂谈",
-                        "area_name": "虚拟日常",
-                        "parent_area_name": "虚拟主播"
-                    },
-                    "anchor_info": { "base_info": { "uname": "主播甲" } }
-                }
-            }),
-            512,
-        )
-        .unwrap();
-        assert_eq!(by_room.room_id, 21465419);
-        assert_eq!(by_room.uname, "主播甲");
-        assert_eq!(by_room.start_time, Some(1795219200));
-
-        let init_snap = parse_room_init_json(
-            &json!({
-                "code": 0,
-                "data": {
-                    "room_id": 21465419,
-                    "short_id": 512,
-                    "uid": 88,
-                    "live_status": 1,
-                    "live_time": 1795219200
-                }
-            }),
-            512,
-        )
-        .unwrap();
-        assert_eq!(init_snap.room_id, 21465419);
-        assert!(parse_room_init_json(&json!({"code": 60004, "message": "not found"}), 1).is_err());
-
-        assert_eq!(
-            parse_buvid3_spi_json(&json!({"data": {"b_3": " BUVID-123 "}})),
-            Some("BUVID-123".to_string())
-        );
-        assert_eq!(
-            parse_set_cookie_buvid3(&["buvid3=XYZ999; Path=/; Domain=.bilibili.com".to_string()]),
-            Some("XYZ999".to_string())
-        );
-
-        let qr = parse_qr_generate_response(&json!({
-            "code": 0,
-            "data": { "url": "https://passport.bilibili.com/qr", "qrcode_key": "k123" }
-        }))
-        .unwrap();
-        assert_eq!(qr.qrcode_key, "k123");
-
-        let my_room = parse_my_room_response(
-            &json!({
-                "code": 0,
-                "data": { "roomStatus": 1, "roomid": 9988, "title": "摸鱼", "liveStatus": 1 }
-            }),
-            "我自己",
-        )
-        .unwrap();
-        assert_eq!(my_room.room_id, 9988);
-        assert!(my_room.is_live);
-
-        let feed_list = parse_following_feed_list_response(&json!({
-            "code": 0,
-            "data": { "list": [{ "roomid": 1001, "uname": "A", "title": "开播" }] }
-        }))
-        .unwrap();
-        assert_eq!(feed_list.len(), 1);
-        assert_eq!(feed_list[0].room_id, 1001);
-
-        let following = parse_following_live_response(&json!({
-            "code": 0,
-            "data": { "list": [
-                { "roomid": 1001, "uname": "A", "title": "开播", "live_status": 1 },
-                { "roomid": 1002, "uname": "B", "title": "下播", "live_status": 0 }
-            ] }
-        }));
-        assert_eq!(following.len(), 1);
-        assert_eq!(following[0].room_id, 1001);
-
-        // apply_room_meta_cmd & sanitize_live_timestamp
-        let mut meta = by_room;
-        assert_eq!(
-            apply_room_meta_cmd(
-                &mut meta,
-                &json!({"cmd": "ROOM_CHANGE", "data": {"title": "新标题", "area_name": "唱歌"}}),
-                1_795_220_000_000,
-            ),
-            RoomMetaUpdate::InfoChanged
-        );
-        assert_eq!(meta.title, "新标题");
-        assert_eq!(meta.area_name, "唱歌");
-
-        assert_eq!(
-            apply_room_meta_cmd(
-                &mut meta,
-                &json!({"cmd": "PREPARING", "round": 1}),
-                1_795_220_005_000,
-            ),
-            RoomMetaUpdate::LiveStopped
-        );
-        assert_eq!(meta.live_status, 2);
-        assert_eq!(meta.start_time, None);
-
-        assert_eq!(
-            apply_room_meta_cmd(
-                &mut meta,
-                &json!({"cmd": "LIVE", "live_time": 1_795_220_010u64}),
-                1_795_220_010_000,
-            ),
-            RoomMetaUpdate::LiveStarted {
-                start_time: 1_795_220_010
-            }
-        );
-        assert_eq!(meta.live_status, 1);
-        assert_eq!(meta.start_time, Some(1_795_220_010));
-
-        assert_eq!(sanitize_live_timestamp(0, 100_000), 100_000);
-        assert_eq!(sanitize_live_timestamp(100_000 + 61_000, 100_000), 100_000);
-        assert_eq!(sanitize_live_timestamp(100_000 - 1_000, 100_000), 99_000);
-    }
-
-    #[test]
-    fn test_event_normalizer_seq_guard_dedup_and_avatar_backfill() {
-        let mut norm = EventNormalizer::new(64);
+        // GUARD_BUY warms avatar cache without emitting an event
         let guard_buy = json!({
             "cmd": "GUARD_BUY",
-            "data": {
-                "uid": 31839477,
-                "username": "清风蓝云KUANG",
-                "guard_level": 3,
-                "num": 1,
-                "price": 198000,
-                "gift_name": "舰长",
-                "sender_uinfo": {
-                    "uid": 31839477,
-                    "base": { "face": "http://i0.hdslb.com/bfs/face/guard.jpg" }
-                }
-            }
+            "data": { "uid": 7, "username": "舰长A", "face": "http://i0.hdslb.com/g.jpg" }
         });
         assert!(
-            norm.process_payload("GUARD_BUY", &guard_buy, 21465419, "主播A")
+            norm.process_payload("GUARD_BUY", &guard_buy, &ctx)
                 .is_empty()
         );
-        assert_eq!(norm.current_seq(), 0);
 
+        // USER_TOAST_MSG inherits cached avatar and deduplicates by payflow_id
         let toast = json!({
             "cmd": "USER_TOAST_MSG",
             "data": {
-                "uid": 31839477,
-                "username": "清风蓝云KUANG",
+                "uid": 7,
+                "username": "舰长A",
                 "guard_level": 3,
                 "num": 1,
-                "price": 168000,
-                "payflow_id": "pf-100",
-                "toast_msg": "在主播房间开通了舰长"
+                "price": 198000,
+                "payflow_id": "pf-001",
+                "role_name": "舰长"
             }
         });
-        let out = norm.process_payload("USER_TOAST_MSG", &toast, 21465419, "主播A");
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].seq, 1);
+        let first = norm.process_payload("USER_TOAST_MSG", &toast, &ctx);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].seq, 1);
         assert_eq!(
-            out[0].face.as_deref(),
-            Some("https://i0.hdslb.com/bfs/face/guard.jpg")
+            first[0].user().unwrap().face.as_deref(),
+            Some("https://i0.hdslb.com/g.jpg")
         );
-
-        let dup = json!({
-            "cmd": "USER_TOAST_MSG_V2",
-            "data": {
-                "guard_info": { "uid": 31839477, "username": "清风蓝云KUANG", "guard_level": 3 },
-                "pay_info": { "num": 1, "price": 198000, "payflow_id": "pf-100" }
-            }
-        });
+        // Duplicate payflow_id skipped
         assert!(
-            norm.process_payload("USER_TOAST_MSG_V2", &dup, 21465419, "主播A")
+            norm.process_payload("USER_TOAST_MSG", &toast, &ctx)
                 .is_empty()
         );
-        assert_eq!(norm.current_seq(), 1);
 
+        // COMBO_SEND gets seq = 0
         let combo = json!({
             "cmd": "COMBO_SEND",
-            "data": { "uid": 777, "uname": "连击侠", "batch_combo_id": "b1" }
+            "data": { "uid": 7, "uname": "舰长A", "batch_combo_id": "c-1" }
         });
-        let out_combo = norm.process_payload("COMBO_SEND", &combo, 21465419, "主播A");
-        assert_eq!(out_combo[0].seq, 0);
-        assert_eq!(norm.current_seq(), 1);
+        let combo_evs = norm.process_payload("COMBO_SEND", &combo, &ctx);
+        assert_eq!(combo_evs.len(), 1);
+        assert_eq!(combo_evs[0].seq, 0);
     }
 
     #[test]
-    fn test_normalize_current_room_guard_level_and_room_snapshot_roundtrip() {
-        let mut norm = EventNormalizer::new(16);
-        let other_room_medal = json!({
-            "cmd": "DANMU_MSG",
-            "info": [
-                [],
-                "hello",
-                [1001, "Alice"],
-                [25, "他房牌", "他房主播", 999999, 0, "", 0, 0, 0, 0, 3, 1, 888888],
-                [], [], [], 0
-            ]
-        });
-        let evs =
-            norm.process_payload_for_room("DANMU_MSG", &other_room_medal, None, 12345, 777, "主播");
-        assert_eq!(evs.len(), 1);
-        assert_eq!(evs[0].guard_level, None);
-
-        let same_room_guard = json!({
-            "cmd": "DANMU_MSG",
-            "info": [
-                [],
-                "hi",
-                [1002, "Bob"],
-                [25, "本房牌", "主播", 12345, 0, "", 0, 0, 0, 0, 2, 1, 777],
-                [], [], [], 2
-            ]
-        });
-        let evs2 =
-            norm.process_payload_for_room("DANMU_MSG", &same_room_guard, None, 12345, 777, "主播");
-        assert_eq!(evs2[0].guard_level, Some(2));
-
-        // Explicit `info[7] == 0` must override a stale/cross-room `info[0][15].user.guard.level`
-        let other_room_uinfo_guard = json!({
-            "cmd": "DANMU_MSG",
-            "info": [
-                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {
-                    "user": { "guard": { "level": 3 } }
-                }],
-                "hi",
-                [1003, "Carol"],
-                [25, "他房牌", "他房主播", 999999, 0, "", 0, 0, 0, 0, 3, 1, 888888],
-                [], [], [], 0
-            ]
-        });
-        let evs3 = norm.process_payload_for_room(
-            "DANMU_MSG",
-            &other_room_uinfo_guard,
-            None,
-            12345,
-            777,
-            "主播",
-        );
-        assert_eq!(evs3[0].guard_level, None);
-
-        // Current-room guard wearing another room's medal still has `info[7] == 3`
-        let current_room_guard_other_medal = json!({
-            "cmd": "DANMU_MSG",
-            "info": [
-                [],
-                "hi",
-                [1004, "Dave"],
-                [25, "他房牌", "他房主播", 999999, 0, "", 0, 0, 0, 0, 0, 1, 888888],
-                [], [], [], 3
-            ]
-        });
-        let evs4 = norm.process_payload_for_room(
-            "DANMU_MSG",
-            &current_room_guard_other_medal,
-            None,
-            12345,
-            777,
-            "主播",
-        );
-        assert_eq!(evs4[0].guard_level, Some(3));
-
-        let snap = RoomInfoSnapshot {
-            room_id: 12345,
-            short_id: 555,
-            uid: 777,
-            uname: "主播".into(),
-            title: "歌回".into(),
-            area_name: "唱见".into(),
-            parent_area_name: "娱乐".into(),
-            live_status: 1,
-            start_time: Some(1_700_000_000),
-        };
-        let raw = snap.to_raw_event(1_700_000_123_000);
-        assert_eq!(RoomInfoSnapshot::from_raw_event(&raw, 0, ""), snap);
-    }
-
-    #[test]
-    fn test_danmu_uname_three_tier_fallback() {
-        // Tier 1: `info[0][15].user.base.name` overrides masked `info[2][1]` ("张**")
-        let tier1_payload = json!({
-            "cmd": "DANMU_MSG",
-            "info": [
-                [
-                    0, 1, 25, 16777215, 1733560000123_u64, 0, 0, "", 0, 0, 0, "", 0, "{}", "{}",
-                    {
-                        "mode": 0,
-                        "user": {
-                            "uid": 10001,
-                            "base": {
-                                "name": "张三丰完整昵称",
-                                "face": "https://i0.hdslb.com/bfs/face/demo.jpg"
-                            }
-                        },
-                        "extra": "{\"uname\":\"备用昵称\"}"
-                    }
-                ],
-                "太极拳好棒",
-                [10001, "张**", 0, 0, 0, 10000, 1, ""]
-            ]
-        });
-        let ev1 = parse_bili_cmd_json("DANMU_MSG", &tier1_payload, 12345, "主播").unwrap();
-        assert_eq!(ev1.uid, 10001);
-        assert_eq!(ev1.uname, "张三丰完整昵称");
-        assert_eq!(ev1.content, "太极拳好棒");
-        match crate::websocket::handle(tier1_payload) {
-            Some(crate::models::BiliMessage::Danmu { user, text }) => {
-                assert_eq!(user, "张三丰完整昵称");
-                assert_eq!(text, "太极拳好棒");
-            }
-            other => panic!("expected BiliMessage::Danmu, got {:?}", other),
-        }
-
-        // Tier 2: `user.base.name` missing/empty -> fall back to `info[0][15].extra` JSON
-        for extra_json in [
-            r#"{"user":{"base":{"name":"来自Extra嵌套昵称"}}}"#,
-            r#"{"uname":"来自ExtraUname"}"#,
-            r#"{"sender_name":"来自ExtraSenderName"}"#,
-        ] {
-            let expected = if extra_json.contains("嵌套") {
-                "来自Extra嵌套昵称"
-            } else if extra_json.contains("Uname") {
-                "来自ExtraUname"
-            } else {
-                "来自ExtraSenderName"
-            };
-            let tier2_payload = json!({
-                "cmd": "DANMU_MSG",
-                "info": [
-                    [
-                        0, 1, 25, 16777215, 1733560000456_u64, 0, 0, "", 0, 0, 0, "", 0, "{}", "{}",
-                        {
-                            "user": { "uid": 10002, "base": { "name": "   " } },
-                            "extra": extra_json
-                        }
-                    ],
-                    "测试extra回退",
-                    [10002, "李**"]
-                ]
-            });
-            let ev2 = parse_bili_cmd_json("DANMU_MSG", &tier2_payload, 12345, "主播").unwrap();
-            assert_eq!(ev2.uname, expected);
-            match crate::websocket::handle(tier2_payload) {
-                Some(crate::models::BiliMessage::Danmu { user, .. }) => {
-                    assert_eq!(user, expected);
-                }
-                other => panic!("expected BiliMessage::Danmu, got {:?}", other),
-            }
-        }
-
-        // Tier 3: legacy minimal payload with only `info[2][1]` -> graceful fallback
-        let tier3_payload = json!({
-            "cmd": "DANMU_MSG",
-            "info": [
-                [0, 1, 25, 16777215, 1733560000789_u64],
-                "历史精简弹幕",
-                [10003, "历史用户旧昵称"]
-            ]
-        });
-        let ev3 = parse_bili_cmd_json("DANMU_MSG", &tier3_payload, 12345, "主播").unwrap();
-        assert_eq!(ev3.uid, 10003);
-        assert_eq!(ev3.uname, "历史用户旧昵称");
-        match crate::websocket::handle(tier3_payload) {
-            Some(crate::models::BiliMessage::Danmu { user, text }) => {
-                assert_eq!(user, "历史用户旧昵称");
-                assert_eq!(text, "历史精简弹幕");
-            }
-            other => panic!("expected BiliMessage::Danmu, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_danmu_identity_badges_and_like_update() {
-        let admin_danmu = json!({
-            "cmd": "DANMU_MSG",
-            "info": [
-                [],
-                "房管来了",
-                [20001, "房管小明", 1],
-                [15, "本房牌", "主播", 12345, 0, "", 0, 0, 0, 0, 3, 1, 777],
-                [], [], [], 3
-            ]
-        });
-        let mut norm = EventNormalizer::new(8);
-        let evs =
-            norm.process_payload_for_room("DANMU_MSG", &admin_danmu, None, 12345, 777, "主播");
-        assert_eq!(evs.len(), 1);
-        assert_eq!(evs[0].is_admin, Some(true));
-        assert_eq!(evs[0].medal_room_id, Some(12345));
-        assert_eq!(evs[0].medal_level, Some(15));
-        assert_eq!(evs[0].guard_level, Some(3));
-
-        let like_upd = json!({
-            "cmd": "LIKE_INFO_V3_UPDATE",
-            "data": { "click_count": 9876 }
-        });
-        let ev_like = parse_bili_cmd_json("LIKE_INFO_V3_UPDATE", &like_upd, 12345, "主播").unwrap();
-        assert_eq!(ev_like.kind, "like_update");
-        assert_eq!(ev_like.room_like_count, Some(9876));
-
-        let info_by_room = json!({
+    fn test_parse_danmu_info_and_gift_config() {
+        let danmu_json = json!({
             "code": 0,
-            "data": { "like_info_v3": { "total_likes": 54321 } }
+            "data": {
+                "token": "abc",
+                "host_list": [
+                    { "host": "h1.example.com", "port": 2243, "wss_port": 443, "ws_port": 2244 }
+                ]
+            }
         });
-        assert_eq!(parse_room_like_total_json(&info_by_room), Some(54321));
+        let info = parse_danmu_info_json(&danmu_json).unwrap();
+        assert_eq!(info.token, "abc");
+        assert_eq!(info.host_list.len(), 1);
+        assert_eq!(info.host_list[0].host, "h1.example.com");
+
+        let gift_cfg = json!({
+            "code": 0,
+            "data": {
+                "list": [
+                    { "id": 32609, "name": "浪漫城堡", "price": 2233000, "coin_type": "gold" }
+                ]
+            }
+        });
+        let items = parse_gift_config_json(&gift_cfg).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, 32609);
+        assert_eq!(items[0].name, "浪漫城堡");
+        assert_eq!(items[0].price, 2233000);
     }
 }

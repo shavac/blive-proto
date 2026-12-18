@@ -1,5 +1,6 @@
 //! Protobuf schemas generated from `event.proto` and schema-driven raw packet enrichment.
 
+use crate::models::{FanMedal, GuardLevel};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use prost::Message as _;
 use serde_json::{Map, Value};
@@ -15,10 +16,9 @@ pub struct PbExtractedUser {
     pub uid: Option<u64>,
     pub uname: Option<String>,
     pub face: Option<String>,
-    pub medal_name: Option<String>,
-    pub medal_level: Option<u32>,
-    pub medal_room_id: Option<u64>,
-    pub guard_level: Option<u8>,
+    pub medal: Option<FanMedal>,
+    /// Direct guard level from `uinfo.guard.level` (current-room when present).
+    pub room_guard_level: Option<GuardLevel>,
 }
 
 pub fn normalize_bili_url(url: &str) -> String {
@@ -56,34 +56,32 @@ pub fn extract_event_user_info(info: &EventUserInfo) -> PbExtractedUser {
             (name, face)
         })
         .unwrap_or((None, None));
-    let (medal_name, medal_level) = info
-        .medal
-        .as_ref()
-        .and_then(|m| {
-            let name = m.name.trim();
-            (!name.is_empty()).then(|| (Some(name.to_string()), (m.level > 0).then_some(m.level)))
+
+    let medal = info.medal.as_ref().and_then(|m| {
+        let name = m.name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        Some(FanMedal {
+            name: name.to_string(),
+            level: m.level,
+            room_id: None,
+            anchor_uid: (m.ruid > 0).then_some(m.ruid),
+            guard_level: GuardLevel::from_u64(u64::from(m.guard_level)),
         })
-        .unwrap_or((None, None));
-    let guard_level = info
+    });
+
+    let room_guard_level = info
         .guard
         .as_ref()
-        .filter(|g| g.level > 0)
-        .and_then(|g| u8::try_from(g.level).ok())
-        .or_else(|| {
-            info.medal
-                .as_ref()
-                .filter(|m| m.guard_level > 0)
-                .and_then(|m| u8::try_from(m.guard_level).ok())
-        });
+        .and_then(|g| GuardLevel::from_u64(u64::from(g.level)));
 
     PbExtractedUser {
         uid: (info.uid > 0).then_some(info.uid),
         uname,
         face,
-        medal_name,
-        medal_level,
-        medal_room_id: None,
-        guard_level,
+        medal,
+        room_guard_level,
     }
 }
 
@@ -141,7 +139,7 @@ fn enrich_raw_value_with_cmd(val: &Value, parent_cmd: Option<&str>) -> Value {
 }
 
 /// Recursively decode Base64 `"pb"` and `"dm_v2"` fields into sibling `"pb_decoded"` / `"dm_v2_decoded"`
-/// JSON nodes using `event.proto` schemas for `*_raw.jsonl` capture.
+/// JSON nodes using `event.proto` schemas for raw packet inspection.
 pub fn enrich_raw_json_with_pb_decoded(val: &Value) -> Value {
     enrich_raw_value_with_cmd(val, None)
 }
