@@ -4,15 +4,13 @@
 //! (no `reqwest::blocking`, safe inside Tokio runtimes), and WSS connections iterate through
 //! the full `host_list` with automatic failover.
 
-pub use crate::frame::{
-    FrameDecodeResult, FrameLimits, Operation, decode_bili_frames, decode_bili_frames_with_limits,
-    get_msg_header, make_auth_packet, make_packet,
-};
-
 use crate::api::BiliApiClient;
 use crate::auth::SessionData;
 use crate::commands::append_cookie_kv;
 use crate::error::BiliError;
+use crate::frame::{
+    FrameLimits, Operation, decode_bili_frames_with_limits, make_auth_packet, make_packet,
+};
 use crate::models::{AuthMessage, DanmuServer};
 use rustls::{ClientConfig, ClientConnection, OwnedTrustAnchor, RootCertStore, StreamOwned};
 use serde_json::Value;

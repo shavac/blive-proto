@@ -2,8 +2,7 @@ syntax = "proto3";
 
 package bili.event;
 
-// Field numbers follow danmuji-next/crates/blivedm's protobuf decoders and real live captures.
-// Separate from the legacy Dm schema so 64-bit user IDs are never truncated.
+// Field numbers follow real Bilibili live captures.
 message EventNamedFace {
   string name = 1;
   string face = 2;

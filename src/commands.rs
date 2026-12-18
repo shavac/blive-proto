@@ -8,30 +8,66 @@ use crate::models::{
     InteractType, QrCodeInfo, RoomContext, RoomInfoSnapshot, RoomMetaUpdate, RoomQuickItem,
     SuperChatEvent, UserBrief, now_unix_ms,
 };
-pub use crate::pb::normalize_bili_url;
 use crate::pb::{
     EventDm, PbExtractedUser, decode_dm, decode_interact_word, decode_send_gift,
-    extract_event_user_info,
+    extract_event_user_info, normalize_bili_url,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use chrono::{FixedOffset, NaiveDateTime, TimeZone};
+#[cfg(feature = "normalizer")]
 use clru::CLruCache;
-use regex::Regex;
 use serde_json::Value;
 use std::collections::BTreeMap;
+#[cfg(feature = "normalizer")]
 use std::num::NonZeroUsize;
-use std::sync::OnceLock;
 
 /// Extract numeric Bilibili room ID from raw digits, live URLs (`https://live.bilibili.com/...`),
 /// or display strings like `21452505 (主播A)`.
 pub fn parse_room_input(input: &str) -> Option<u64> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"(?:live\.bilibili\.com/(?:h5/)?|^\s*)(\d+)").expect("valid room regex")
-    });
-    let caps = re.captures(input.trim())?;
-    let id: u64 = caps.get(1)?.as_str().parse().ok()?;
-    if id > 0 { Some(id) } else { None }
+    let trimmed = input.trim();
+    let digits_start = if let Some(idx) = trimmed.find("live.bilibili.com/") {
+        let after = &trimmed[idx + "live.bilibili.com/".len()..];
+        after.strip_prefix("h5/").unwrap_or(after)
+    } else {
+        trimmed
+    };
+    let digits: String = digits_start
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u64>().ok().filter(|&id| id > 0)
+}
+
+/// Convert civil date (proleptic Gregorian) to days since 1970-01-01 (Howard Hinnant algorithm).
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day > max_day {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146097 + doe as i64 - 719468)
 }
 
 /// Parse Bilibili `live_time` (`"YYYY-MM-DD HH:MM:SS"` in Asia/Shanghai UTC+8) into Unix seconds
@@ -44,10 +80,26 @@ pub fn parse_bili_live_time_to_unix_secs(live_status: u8, live_time: &str) -> Op
     if trimmed.is_empty() || trimmed == "0000-00-00 00:00:00" {
         return None;
     }
-    let naive = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S").ok()?;
-    let shanghai = FixedOffset::east_opt(8 * 3600)?;
-    let dt = shanghai.from_local_datetime(&naive).single()?;
-    u64::try_from(dt.timestamp()).ok().filter(|&t| t > 0)
+    let (date_part, time_part) = trimmed.split_once(' ')?;
+    let mut d_it = date_part.split('-');
+    let year: i64 = d_it.next()?.parse().ok()?;
+    let month: u32 = d_it.next()?.parse().ok()?;
+    let day: u32 = d_it.next()?.parse().ok()?;
+    if d_it.next().is_some() {
+        return None;
+    }
+    let mut t_it = time_part.split(':');
+    let hour: u32 = t_it.next()?.parse().ok()?;
+    let minute: u32 = t_it.next()?.parse().ok()?;
+    let second: u32 = t_it.next()?.parse().ok()?;
+    if t_it.next().is_some() || hour >= 24 || minute >= 60 || second >= 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    let utc_secs =
+        days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)
+            - 8 * 3600;
+    u64::try_from(utc_secs).ok().filter(|&t| t > 0)
 }
 
 pub fn extract_cookie_value(cookie_str: &str, key: &str) -> Option<String> {
@@ -991,15 +1043,6 @@ pub fn parse_bili_cmd_events(
         .collect()
 }
 
-/// Convenience wrapper returning the first event produced by [`parse_bili_cmd_events`].
-pub fn parse_bili_cmd_json(
-    cmd: &str,
-    payload: &Value,
-    ctx: &RoomContext<'_>,
-) -> Option<EventEnvelope> {
-    parse_bili_cmd_events(cmd, payload, ctx).into_iter().next()
-}
-
 fn parse_single_bili_cmd_json(
     cmd: &str,
     payload: &Value,
@@ -1884,17 +1927,20 @@ pub fn sanitize_live_timestamp(timestamp_ms: u64, now_ms: u64) -> u64 {
     }
 }
 
+#[cfg(feature = "normalizer")]
 const GUARD_DEDUP_CACHE_SIZE: usize = 256;
 
 /// Stateful per-session normalizer:
 /// assigns monotonic `seq`, caches & backfills avatars via LRU, skips `GUARD_BUY`
 /// (while warming avatar cache), and deduplicates `USER_TOAST_MSG(/V2)` by `payflow_id`.
+#[cfg(feature = "normalizer")]
 pub struct EventNormalizer {
     seq: u64,
     guard_payflow_cache: CLruCache<String, ()>,
     avatar_cache: CLruCache<u64, String>,
 }
 
+#[cfg(feature = "normalizer")]
 impl EventNormalizer {
     pub fn new(avatar_cache_size: usize) -> Self {
         let avatar_cap = NonZeroUsize::new(avatar_cache_size.max(1)).expect("non-zero capacity");
@@ -2077,7 +2123,10 @@ mod tests {
             ]
         });
 
-        let env = parse_bili_cmd_json("DANMU_MSG", &payload, &ctx).unwrap();
+        let env = parse_bili_cmd_events("DANMU_MSG", &payload, &ctx)
+            .into_iter()
+            .next()
+            .unwrap();
         match env.event {
             BiliEvent::Danmu(d) => {
                 assert_eq!(d.user.uid, 42);
@@ -2138,7 +2187,10 @@ mod tests {
             "data": { "pb": BASE64_STANDARD.encode(pb_gift.encode_to_vec()) }
         });
 
-        let env = parse_bili_cmd_json("SEND_GIFT_V2", &payload, &ctx).unwrap();
+        let env = parse_bili_cmd_events("SEND_GIFT_V2", &payload, &ctx)
+            .into_iter()
+            .next()
+            .unwrap();
         assert_eq!(env.timestamp_ms, 1734500000000);
         match env.event {
             BiliEvent::Gift(g) => {
@@ -2178,7 +2230,10 @@ mod tests {
                 "user_info": { "uname": "SC用户", "face": "http://i0.hdslb.com/sc.jpg" }
             }
         });
-        let env = parse_bili_cmd_json("SUPER_CHAT_MESSAGE", &sc, &ctx).unwrap();
+        let env = parse_bili_cmd_events("SUPER_CHAT_MESSAGE", &sc, &ctx)
+            .into_iter()
+            .next()
+            .unwrap();
         match env.event {
             BiliEvent::SuperChat(s) => {
                 assert_eq!(s.id, Some(987654));
@@ -2234,7 +2289,10 @@ mod tests {
             "cmd": "INTERACT_WORD_V2",
             "data": { "pb": BASE64_STANDARD.encode(iw.encode_to_vec()) }
         });
-        let env = parse_bili_cmd_json("INTERACT_WORD_V2", &payload, &ctx).unwrap();
+        let env = parse_bili_cmd_events("INTERACT_WORD_V2", &payload, &ctx)
+            .into_iter()
+            .next()
+            .unwrap();
         match env.event {
             BiliEvent::Interact {
                 user,
@@ -2248,6 +2306,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "normalizer")]
     #[test]
     fn test_event_normalizer_seq_avatar_and_guard_dedup() {
         let ctx = test_ctx();

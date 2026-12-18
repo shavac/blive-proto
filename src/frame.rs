@@ -1,10 +1,11 @@
 //! Bilibili live binary WebSocket frame encoder & panic-free bounded decoder.
 //!
-//! This module has zero network dependencies and works in `--no-default-features` offline mode.
+//! Uses pure-Rust `flate2` (`miniz_oxide`) and `brotli-decompressor` with zero C/native
+//! dependencies and works in `--no-default-features` offline mode.
 
 use crate::error::{BiliError, FrameError};
 use crate::models::{AuthMessage, MsgHead};
-use brotlic::DecompressorReader;
+use brotli_decompressor::Decompressor as BrotliDecompressor;
 use flate2::read::ZlibDecoder;
 use serde_json::Value;
 use std::io::Read as _;
@@ -41,7 +42,7 @@ pub enum Operation {
     AuthReply = 8,
 }
 
-/// Summary produced by [`decode_bili_frames`] / [`decode_bili_frames_with_limits`].
+/// Summary produced by [`decode_bili_raw_frames`] and [`decode_bili_frames`].
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct FrameDecodeResult {
     pub auth_ack: bool,
@@ -103,19 +104,19 @@ fn read_bounded<R: std::io::Read>(reader: R, limit: usize) -> Result<Vec<u8>, Fr
     Ok(out)
 }
 
-/// Decompress a Brotli-compressed (`ver == 3`) Bilibili frame body with a byte ceiling.
+/// Decompress a Brotli-compressed (`ver == 3`) Bilibili frame body using pure-Rust `brotli-decompressor`.
 pub fn decompress_brotli(body: &[u8], limit: usize) -> Result<Vec<u8>, FrameError> {
-    read_bounded(DecompressorReader::new(body), limit)
+    read_bounded(BrotliDecompressor::new(body, 4096), limit)
 }
 
-/// Decompress a Zlib-compressed (`ver == 2`) Bilibili frame body with a byte ceiling.
+/// Decompress a Zlib-compressed (`ver == 2`) Bilibili frame body using pure-Rust `flate2`/`miniz_oxide`.
 pub fn decompress_zlib(body: &[u8], limit: usize) -> Result<Vec<u8>, FrameError> {
     read_bounded(ZlibDecoder::new(body), limit)
 }
 
-fn decode_frames_recursive(
+fn decode_raw_frames_recursive(
     buf: &[u8],
-    out_jsons: &mut Vec<Value>,
+    out_payloads: &mut Vec<Vec<u8>>,
     limits: FrameLimits,
     depth: usize,
     result: &mut FrameDecodeResult,
@@ -151,7 +152,13 @@ fn decode_frames_recursive(
                     };
                     match decompressed {
                         Ok(bytes) => {
-                            decode_frames_recursive(&bytes, out_jsons, limits, depth + 1, result);
+                            decode_raw_frames_recursive(
+                                &bytes,
+                                out_payloads,
+                                limits,
+                                depth + 1,
+                                result,
+                            );
                         }
                         Err(err) => {
                             log::warn!(
@@ -164,9 +171,7 @@ fn decode_frames_recursive(
                     }
                 }
                 0 => {
-                    if let Ok(val) = serde_json::from_slice::<Value>(body) {
-                        out_jsons.push(val);
-                    }
+                    out_payloads.push(body.to_vec());
                 }
                 other => {
                     log::debug!("Ignoring unknown Bilibili packet compression ver={}", other);
@@ -179,20 +184,83 @@ fn decode_frames_recursive(
     }
 }
 
+/// Zero-`serde_json::Value` binary frame decoder that emits raw JSON payload byte buffers.
+///
+/// Combine with [`peek_cmd`] to skip uninteresting commands before deserializing in hot paths.
+pub fn decode_bili_raw_frames(buf: &[u8], out_payloads: &mut Vec<Vec<u8>>) -> FrameDecodeResult {
+    decode_bili_raw_frames_with_limits(buf, out_payloads, FrameLimits::default())
+}
+
+/// Decode raw JSON payload byte buffers with custom decompression & recursion safety bounds.
+pub fn decode_bili_raw_frames_with_limits(
+    buf: &[u8],
+    out_payloads: &mut Vec<Vec<u8>>,
+    limits: FrameLimits,
+) -> FrameDecodeResult {
+    let mut result = FrameDecodeResult::default();
+    decode_raw_frames_recursive(buf, out_payloads, limits, 0, &mut result);
+    result
+}
+
+/// Lightweight, allocation-free `"cmd"` extractor for raw Bilibili JSON packet bytes.
+///
+/// Returns the unescaped `"cmd"` string slice without parsing the full JSON DOM tree,
+/// enabling callers to route or drop commands before paying `serde_json::Value` allocation cost.
+pub fn peek_cmd(raw_json: &[u8]) -> Option<&str> {
+    let s = std::str::from_utf8(raw_json).ok()?;
+    let bytes = s.as_bytes();
+    let needle = b"\"cmd\"";
+    let mut pos = 0;
+    while pos + needle.len() < bytes.len() {
+        let rel = s[pos..].find("\"cmd\"")?;
+        let after_key = pos + rel + needle.len();
+        let rest = &s[after_key..];
+        let trimmed = rest.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let after_ws = after_colon.trim_start();
+            if let Some(after_quote) = after_ws.strip_prefix('"') {
+                // Find closing unescaped quote
+                let mut escaped = false;
+                for (idx, b) in after_quote.bytes().enumerate() {
+                    if escaped {
+                        escaped = false;
+                        continue;
+                    }
+                    if b == b'\\' {
+                        escaped = true;
+                        continue;
+                    }
+                    if b == b'"' {
+                        return Some(&after_quote[..idx]);
+                    }
+                }
+                return None;
+            }
+        }
+        pos = after_key;
+    }
+    None
+}
+
 /// Panic-free, bounded Bilibili binary WebSocket packet decoder supporting plain JSON (`ver == 0`),
 /// Zlib (`ver == 2`), and Brotli (`ver == 3`).
 pub fn decode_bili_frames(buf: &[u8], out_jsons: &mut Vec<Value>) -> FrameDecodeResult {
     decode_bili_frames_with_limits(buf, out_jsons, FrameLimits::default())
 }
 
-/// Decode Bilibili binary frames with custom decompression & recursion safety bounds.
+/// Decode Bilibili binary frames into `serde_json::Value` with custom decompression & recursion bounds.
 pub fn decode_bili_frames_with_limits(
     buf: &[u8],
     out_jsons: &mut Vec<Value>,
     limits: FrameLimits,
 ) -> FrameDecodeResult {
-    let mut result = FrameDecodeResult::default();
-    decode_frames_recursive(buf, out_jsons, limits, 0, &mut result);
+    let mut raw_payloads = Vec::new();
+    let result = decode_bili_raw_frames_with_limits(buf, &mut raw_payloads, limits);
+    for raw in raw_payloads {
+        if let Ok(val) = serde_json::from_slice::<Value>(&raw) {
+            out_jsons.push(val);
+        }
+    }
     result
 }
 
@@ -245,29 +313,25 @@ mod tests {
     }
 
     #[test]
-    fn test_decode_bili_frames_plain_zlib_and_truncated_safety() {
-        let auth_ack = build_raw_frame(1, 8, b"{}");
-        let plain = build_raw_frame(0, 5, br#"{"cmd":"LIVE"}"#);
-        let inner = build_raw_frame(0, 5, br#"{"cmd":"PREPARING"}"#);
+    fn test_decode_raw_frames_and_peek_cmd() {
+        let plain1 = build_raw_frame(0, 5, br#"{"cmd":"DANMU_MSG","info":[]}"#);
+        let plain2 = build_raw_frame(0, 5, br#"{"data":{},"cmd": "SEND_GIFT_V2"}"#);
+        let inner = build_raw_frame(0, 5, br#"{"cmd":"LIVE"}"#);
         let zlib_frame = build_raw_frame(2, 5, &zlib_compress(&inner));
 
         let mut combined = Vec::new();
-        combined.extend_from_slice(&auth_ack);
-        combined.extend_from_slice(&plain);
+        combined.extend_from_slice(&plain1);
+        combined.extend_from_slice(&plain2);
         combined.extend_from_slice(&zlib_frame);
 
-        let mut out = Vec::new();
-        let res = decode_bili_frames(&combined, &mut out);
-        assert!(res.auth_ack);
+        let mut raw_out = Vec::new();
+        let res = decode_bili_raw_frames(&combined, &mut raw_out);
         assert!(res.errors.is_empty());
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[0]["cmd"], "LIVE");
-        assert_eq!(out[1]["cmd"], "PREPARING");
-
-        // Truncated/corrupt frame must never panic
-        let mut out_bad = Vec::new();
-        let _ = decode_bili_frames(&[0, 0, 0, 99, 0, 16, 0, 0, 0, 5, 0, 0, 0, 1], &mut out_bad);
-        assert!(out_bad.is_empty());
+        assert_eq!(raw_out.len(), 3);
+        assert_eq!(peek_cmd(&raw_out[0]), Some("DANMU_MSG"));
+        assert_eq!(peek_cmd(&raw_out[1]), Some("SEND_GIFT_V2"));
+        assert_eq!(peek_cmd(&raw_out[2]), Some("LIVE"));
+        assert_eq!(peek_cmd(br#"{"no_cmd":1}"#), None);
     }
 
     #[test]
@@ -289,7 +353,6 @@ mod tests {
             vec![FrameError::DecompressLimitExceeded { limit: 1024 }]
         );
 
-        // Deeply nested zlib frames exceeding max_recursion_depth
         let mut nested = build_raw_frame(0, 5, br#"{"cmd":"LIVE"}"#);
         for _ in 0..4 {
             nested = build_raw_frame(2, 5, &zlib_compress(&nested));

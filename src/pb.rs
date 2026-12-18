@@ -5,9 +5,14 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use prost::Message as _;
 use serde_json::{Map, Value};
 
+#[cfg(feature = "codegen")]
 pub mod schema {
     include!(concat!(env!("OUT_DIR"), "/bili.event.rs"));
 }
+
+#[cfg(not(feature = "codegen"))]
+#[path = "pb_generated.rs"]
+pub mod schema;
 
 pub use schema::*;
 

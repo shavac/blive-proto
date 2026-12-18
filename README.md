@@ -1,18 +1,26 @@
 # blive-proto
 
-Bilibili live room danmaku WebSocket, Protobuf, command, and authentication protocol library in Rust.
+Pure-Rust Bilibili live room danmaku WebSocket, Protobuf, command, and authentication protocol library.
 
 ## Features
 
-- **Modular Cargo Features**:
-  - `default = ["http", "ws"]`
-  - `http`: Async REST client ([`api::BiliApiClient`](src/api.rs)) with `rustls-tls`, connection pooling, and TTL-cached WBI signing keys.
-  - `ws`: Managed WebSocket session ([`websocket::LiveWsSession`](src/websocket.rs)) over pure `rustls` + `tungstenite` with `host_list` failover (implies `http`, no `native-tls` or `reqwest::blocking`).
-  - `--no-default-features`: Pure offline protocol library (strongly-typed models, bounded frame codec, Protobuf schemas, command & auth parsers) with zero network dependencies.
-- **Strongly-Typed Event Model** ([`models`](src/models.rs)): [`EventEnvelope`] + tagged [`BiliEvent`] enum preserving full protocol metadata (e.g. `gift_id`, `blind_gift`, `GiftMedia`, SuperChat `id`/`end_time`, danmaku `color`/`reply_mid`, `GuardLevel`, `CoinType`, `InteractType`).
-- **Bounded Binary Frame Codec** ([`frame`](src/frame.rs)): Panic-free plain JSON (`ver=0`), Zlib (`ver=2`), and Brotli (`ver=3`) decoder with configurable decompression byte ceiling and recursion depth limits.
-- **Schema-Driven Protobuf Decoding** ([`pb`](src/pb.rs)): Compile-time code generation from [`proto/event.proto`](proto/event.proto) via `prost-build` and `protoc-bin-vendored`.
-- **Single-Pass Parsers & Stateful Normalizer** ([`commands`](src/commands.rs)): Zero-clone JSON extraction, single-pass current-room guard normalization via [`RoomContext`], and [`EventNormalizer`] (monotonic `seq`, LRU avatar backfill, `GUARD_BUY` dedup, `payflow_id` dedup).
+- **100% Pure Rust (Zero C/Native Dependencies)**:
+  - Binary decompression uses pure-Rust `flate2` (`miniz_oxide`) and `brotli-decompressor >= 6.2` (no `brotlic-sys` / C compiler).
+  - TLS uses pure-Rust `rustls` + `webpki-roots` (no `native-tls` / OpenSSL).
+  - Protobuf schemas are pre-generated in [`src/pb_generated.rs`](src/pb_generated.rs); `prost-build` + `protoc-bin-vendored` are behind the optional `codegen` feature.
+- **Fine-Grained Cargo Features**:
+  - `default = ["commands", "normalizer", "auth", "http", "ws"]`
+  - `--no-default-features`: minimal stateless protocol core (`models`, `error`, `frame`, pre-generated `pb`) with zero network/stateful/C dependencies.
+  - `commands`: stateless Bilibili JSON/Protobuf command & REST response parsers (zero `chrono` / `regex`).
+  - `normalizer`: stateful [`commands::EventNormalizer`] with LRU avatar & guard dedup caches (`clru`).
+  - `auth`: session cookies, QR login FSM, danmaku send response parsers, and WBI signing.
+  - `http`: async REST client ([`api::BiliApiClient`](src/api.rs)) via `reqwest` (`rustls-tls`) with TTL-cached WBI keys.
+  - `ws`: managed WebSocket session ([`websocket::LiveWsSession`](src/websocket.rs)) over pure `rustls` + `tungstenite` with `host_list` failover.
+  - `codegen`: regenerate `bili.event.rs` from [`proto/event.proto`](proto/event.proto) at build time.
+- **Zero-`Value` Hot-Path Frame Decoding** ([`frame`](src/frame.rs)):
+  - [`decode_bili_raw_frames`] + [`peek_cmd`] let high-throughput consumers route or drop packets before paying `serde_json::Value` allocation cost.
+  - Bounded decompression (default 16 MiB) and recursion depth (default 8) protect against compression bombs.
+- **Strongly-Typed Event Model** ([`models`](src/models.rs)): [`EventEnvelope`] + tagged [`BiliEvent`] preserving `gift_id`, `blind_gift`, `GiftMedia`, SuperChat `id`/`end_time`, danmaku `color`/`reply_mid`, `GuardLevel`, `CoinType`, `InteractType`.
 - **Typed Error Hierarchy** ([`error`](src/error.rs)): Structured [`BiliError`], [`FrameError`], and [`SendDanmakuError`] via `thiserror`.
 
 ## Installation
@@ -22,7 +30,7 @@ Bilibili live room danmaku WebSocket, Protobuf, command, and authentication prot
 blive-proto = "0.3"
 ```
 
-For offline log/packet parsing without network dependencies:
+Minimal pure-Rust frame + Protobuf core (no network, no LRU state, no `protoc`):
 
 ```toml
 [dependencies]
@@ -33,20 +41,24 @@ blive-proto = { version = "0.3", default-features = false }
 
 ```rust
 use blive_proto::commands::{parse_bili_cmd_events, parse_room_input};
-use blive_proto::frame::decode_bili_frames;
+use blive_proto::frame::{decode_bili_raw_frames, peek_cmd};
 use blive_proto::models::{BiliEvent, RoomContext};
 use serde_json::Value;
 
 let room_id = parse_room_input("https://live.bilibili.com/21465419").unwrap();
 let ctx = RoomContext::new(room_id, 0, "Streamer");
 
-let mut packets: Vec<Value> = Vec::new();
+let mut raw_packets: Vec<Vec<u8>> = Vec::new();
 let ws_bytes: &[u8] = &[];
-let _frame_res = decode_bili_frames(ws_bytes, &mut packets);
+let _frame_res = decode_bili_raw_frames(ws_bytes, &mut raw_packets);
 
-for pkt in &packets {
-    let cmd = pkt["cmd"].as_str().unwrap_or("");
-    for env in parse_bili_cmd_events(cmd, pkt, &ctx) {
+for raw in &raw_packets {
+    let Some(cmd) = peek_cmd(raw) else { continue };
+    if cmd != "DANMU_MSG" && cmd != "SEND_GIFT" && cmd != "SEND_GIFT_V2" {
+        continue;
+    }
+    let Ok(pkt) = serde_json::from_slice::<Value>(raw) else { continue };
+    for env in parse_bili_cmd_events(cmd, &pkt, &ctx) {
         match env.event {
             BiliEvent::Danmu(d) => println!("[danmu] {}: {}", d.user.uname, d.content),
             BiliEvent::Gift(g) => println!("[gift] {}: {} x{} ({} gold)", g.user.uname, g.gift_name, g.num, g.total_coin),

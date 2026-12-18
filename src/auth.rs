@@ -2,32 +2,29 @@
 //!
 //! This module has zero network dependencies and works in `--no-default-features` offline mode.
 
-use crate::commands::{extract_cookie_value, value_as_u64};
-use crate::error::{BiliError, SendDanmakuError};
+use crate::error::SendDanmakuError;
 use crate::models::AuthState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+fn value_as_u64(v: &Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
+        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+}
+
 /// Unified desktop browser User-Agent used across all Bilibili HTTP and handshake requests.
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
-pub const UID_INIT_URL: &str = "https://api.bilibili.com/x/web-interface/nav";
-pub const BUVID_INIT_URL: &str = "https://data.bilibili.com/v/";
-pub const ROOM_INIT_URL: &str =
-    "https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom";
-pub const DANMAKU_SERVER_CONF_URL: &str =
-    "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo";
 
 /// Bilibili session cookies (`SESSDATA`, `bili_jct`, `DedeUserID`, optional `buvid3`/`buvid4`)
 /// and cached profile metadata.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SessionData {
-    #[serde(rename = "SESSDATA", alias = "sessdata")]
+    #[serde(rename = "SESSDATA")]
     pub sessdata: String,
-    #[serde(rename = "bili_jct", alias = "biliJct")]
     pub bili_jct: String,
-    #[serde(rename = "DedeUserID", alias = "dede_user_id")]
+    #[serde(rename = "DedeUserID")]
     pub dede_user_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buvid3: Option<String>,
@@ -230,18 +227,6 @@ pub fn parse_send_danmaku_response(resp: &Value) -> Result<(), SendDanmakuError>
             detail.to_string()
         })),
     }
-}
-
-/// Validate explicit Bilibili cookies and fail with a typed error when missing.
-pub fn resolve_cookies(provided_cookie: Option<&str>) -> Result<String, BiliError> {
-    if let Some(cookie) = provided_cookie
-        && extract_cookie_value(cookie, "SESSDATA").is_some_and(|v| v != "dummy_sessdata")
-    {
-        return Ok(cookie.to_string());
-    }
-    Err(BiliError::AuthRequired(
-        "No valid explicit cookies supplied".to_string(),
-    ))
 }
 
 /// WBI signing keys extracted from `x/web-interface/nav` (`data.wbi_img`).

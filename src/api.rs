@@ -2,8 +2,7 @@
 //! gift config, and danmaku send APIs.
 
 use crate::auth::{
-    BUVID_INIT_URL, DANMAKU_MAX_CHARS, DANMAKU_SERVER_CONF_URL, QrPollStatus, ROOM_INIT_URL,
-    SessionData, UID_INIT_URL, USER_AGENT, WbiKeys, encode_wbi, form_urlencode,
+    DANMAKU_MAX_CHARS, QrPollStatus, SessionData, USER_AGENT, WbiKeys, encode_wbi, form_urlencode,
     parse_live_user_info_response, parse_nav_response, parse_qr_poll_response,
     parse_send_danmaku_response, parse_wbi_keys_from_nav_json,
 };
@@ -24,7 +23,7 @@ use serde_json::Value;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const NAV_URL: &str = UID_INIT_URL;
+pub const NAV_URL: &str = "https://api.bilibili.com/x/web-interface/nav";
 pub const LIVE_USER_INFO_URL: &str =
     "https://api.live.bilibili.com/xlive/web-ucenter/user/get_user_info";
 pub const QR_GENERATE_URL: &str =
@@ -38,10 +37,13 @@ pub const FOLLOWING_LIVE_URL: &str =
     "https://api.live.bilibili.com/xlive/web-ucenter/user/following";
 pub const MASTER_INFO_URL: &str = "https://api.live.bilibili.com/live_user/v1/Master/info";
 pub const ROOM_GET_INFO_URL: &str = "https://api.live.bilibili.com/room/v1/Room/get_info";
-pub const GET_INFO_BY_ROOM_URL: &str = ROOM_INIT_URL;
+pub const GET_INFO_BY_ROOM_URL: &str =
+    "https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByRoom";
 pub const ROOM_INIT_API_URL: &str = "https://api.live.bilibili.com/room/v1/Room/room_init";
+pub const DANMAKU_SERVER_CONF_URL: &str =
+    "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo";
 pub const FINGER_SPI_URL: &str = "https://api.bilibili.com/x/frontend/finger/spi";
-pub const BUVID_FALLBACK_URL: &str = BUVID_INIT_URL;
+pub const BUVID_FALLBACK_URL: &str = "https://data.bilibili.com/v/";
 pub const ACTIVE_SUPER_CHAT_URL: &str =
     "https://api.live.bilibili.com/av/v1/SuperChat/getMessageList";
 pub const GIFT_CONFIG_URL: &str =
