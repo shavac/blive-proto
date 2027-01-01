@@ -41,14 +41,14 @@ Authentication refusals surface as `BiliError::Frame(FrameError::AuthRejected { 
 
 ```toml
 [dependencies]
-blive-proto = "0.3"
+blive-proto = "0.4"
 ```
 
 Minimal pure-Rust frame + Protobuf core (no network, no LRU state, no `protoc`):
 
 ```toml
 [dependencies]
-blive-proto = { version = "0.3", default-features = false }
+blive-proto = { version = "0.4", default-features = false }
 ```
 
 ## Quick Example
