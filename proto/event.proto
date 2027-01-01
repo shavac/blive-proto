@@ -99,7 +99,8 @@ message EventGiftInfo {
   string img_basic = 1;
   string webp = 2;
   optional uint64 effect_id = 3;
-  string frame_animation = 4;
+  // WebSocket captures encode field 4 as a varint, unlike the REST animation URL.
+  uint64 frame_animation = 4;
   string gif = 5;
   string has_imaged_gift = 6;
 }

@@ -39,8 +39,37 @@ pub fn decode_interact_word(bytes: &[u8]) -> Option<EventInteractWord> {
     EventInteractWord::decode(bytes).ok()
 }
 
+/// Keep valid siblings if an individual length-delimited gift item is malformed.
+/// A corrupt envelope or truncated item boundary still invalidates the batch.
 pub fn decode_send_gift(bytes: &[u8]) -> Option<EventSendGift> {
-    EventSendGift::decode(bytes).ok()
+    match EventSendGift::decode(bytes) {
+        Ok(gift) => Some(gift),
+        Err(_err) => {
+            #[cfg(feature = "commands")]
+            log::warn!("SEND_GIFT_V2 decode failed, retrying individual items: {_err}");
+            recover_gift_items(bytes)
+        }
+    }
+}
+
+fn recover_gift_items(mut bytes: &[u8]) -> Option<EventSendGift> {
+    use prost::encoding::{WireType, decode_key};
+    let mut gift = EventSendGift::default();
+    while !bytes.is_empty() {
+        let (tag, wire) = decode_key(&mut bytes).ok()?;
+        if tag == 10 && wire == WireType::LengthDelimited {
+            let len = prost::decode_length_delimiter(&mut bytes).ok()?;
+            let (item, rest) = bytes.split_at_checked(len)?;
+            bytes = rest;
+            if let Ok(item) = EventGiftItem::decode(item) {
+                gift.gift_items.push(item);
+            }
+        } else {
+            gift.merge_field(tag, wire, &mut bytes, Default::default())
+                .ok()?;
+        }
+    }
+    (!gift.gift_items.is_empty()).then_some(gift)
 }
 
 pub fn decode_online_rank(bytes: &[u8]) -> Option<EventOnlineRank> {
@@ -147,4 +176,28 @@ fn enrich_raw_value_with_cmd(val: &Value, parent_cmd: Option<&str>) -> Value {
 /// JSON nodes using `event.proto` schemas for raw packet inspection.
 pub fn enrich_raw_json_with_pb_decoded(val: &Value) -> Value {
     enrich_raw_value_with_cmd(val, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gift_batch_recovers_siblings_but_rejects_truncated_envelopes() {
+        // Tag 10 repeated three times. The middle gift has a truncated name.
+        let mut data = vec![
+            0x08, 42, 0x52, 3, 0x12, 1, b'A', 0x52, 2, 0x12, 9, 0x52, 3, 0x12, 1, b'B', 0x12, 1,
+            b'U',
+        ];
+        assert!(EventSendGift::decode(data.as_slice()).is_err());
+        let gift = decode_send_gift(&data).unwrap();
+        assert_eq!(gift.uid, 42);
+        assert_eq!(gift.uname, "U");
+        assert_eq!(gift.gift_items.len(), 2);
+        assert_eq!(gift.gift_items[0].gift_name, "A");
+        assert_eq!(gift.gift_items[1].gift_name, "B");
+        data.extend([0x52, 4, 0x08]);
+        assert!(decode_send_gift(&data).is_none());
+        assert!(decode_send_gift(&[0x52, 2, 0x12, 9]).is_none());
+    }
 }

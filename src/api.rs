@@ -228,13 +228,37 @@ impl BiliApiClient {
         cookie: Option<&str>,
     ) -> Result<Vec<GiftConfigItem>, BiliError> {
         let req = match room_id {
-            Some(rid) => self
-                .live_get(ROOM_GIFT_LIST_URL, cookie)
-                .query(&[("platform", "web"), ("room_id", &rid.to_string())]),
+            Some(rid) => self.room_gift_request(rid, cookie),
             None => self
                 .live_get(GIFT_CONFIG_URL, cookie)
                 .query(&[("platform", "pc")]),
         };
+        Self::load_gift_config(req).await
+    }
+
+    fn room_gift_request(&self, room_id: u64, cookie: Option<&str>) -> reqwest::RequestBuilder {
+        self.live_get(ROOM_GIFT_LIST_URL, cookie)
+            .query(&[("platform", "pc")])
+            .query(&[("room_id", room_id)])
+    }
+
+    /// Include the current parent and child area for activity-specific gifts.
+    pub async fn fetch_room_gift_config_for_area(
+        &self,
+        room_id: u64,
+        area_parent_id: u64,
+        area_id: u64,
+        cookie: Option<&str>,
+    ) -> Result<Vec<GiftConfigItem>, BiliError> {
+        let req = self
+            .room_gift_request(room_id, cookie)
+            .query(&[("area_parent_id", area_parent_id), ("area_id", area_id)]);
+        Self::load_gift_config(req).await
+    }
+
+    async fn load_gift_config(
+        req: reqwest::RequestBuilder,
+    ) -> Result<Vec<GiftConfigItem>, BiliError> {
         let json: Value = req
             .send()
             .await

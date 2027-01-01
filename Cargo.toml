@@ -16,10 +16,10 @@ path = "src/lib.rs"
 
 [features]
 default = ["commands", "normalizer", "auth", "http", "ws"]
-commands = []
+commands = ["dep:log"]
 normalizer = ["commands", "dep:clru"]
 auth = ["dep:md5", "dep:url"]
-http = ["commands", "auth", "dep:reqwest", "dep:log"]
+http = ["commands", "auth", "dep:reqwest"]
 ws = ["http", "dep:tungstenite", "dep:rustls", "dep:webpki-roots", "dep:tokio"]
 codegen = ["dep:prost-build", "dep:protoc-bin-vendored"]
 

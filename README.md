@@ -23,6 +23,12 @@ Rust Bilibili live room danmaku WebSocket, Protobuf, command, and authentication
 - **Strongly-Typed Event Model** ([`models`](src/models.rs)): [`EventEnvelope`] + tagged [`BiliEvent`] preserving `gift_id`, `blind_gift`, `GiftMedia`, SuperChat `id`/`end_time`, danmaku `color`/`reply_mid`, `GuardLevel`, `CoinType`, `InteractType`.
 - **Typed Error Hierarchy** ([`error`](src/error.rs)): Structured [`BiliError`], [`FrameError`], and [`SendDanmakuError`] via `thiserror`.
 
+## Gift compatibility
+
+`SEND_GIFT_V2` carries a numeric animation field. In the generated WebSocket schema, `EventGiftInfo.frame_animation` changed from `String` to `u64`. The REST field with the same name can contain a URL. If an individual gift item fails to decode, the decoder retains valid items from the same batch when the surrounding message is intact.
+
+`fetch_gift_config(Some(room_id), cookie)` combines base and room-specific gifts by ID, giving room entries priority. Use `fetch_room_gift_config_for_area(room_id, area_parent_id, area_id, cookie)` to request activity gifts for a specific area.
+
 ## Session behavior
 
 `LiveWsSession::connect` and `reconnect` require a Tokio runtime. They offload blocking socket work and wait for a successful AUTH reply before returning. Connection attempts use a 5-second TCP timeout per address, a 10-second handshake read timeout and a 5-second write timeout. The caller supplies a positive read timeout for subsequent polling. Run synchronous `poll_next` and `close` on a blocking worker.

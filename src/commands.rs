@@ -845,7 +845,8 @@ fn parse_send_gift_v2_events(
     else {
         return Vec::new();
     };
-    let Ok(bytes) = BASE64_STANDARD.decode(pb_b64) else {
+    let Ok(bytes) = BASE64_STANDARD.decode(pb_b64.trim()) else {
+        log::warn!("SEND_GIFT_V2 contains invalid base64");
         return Vec::new();
     };
     let Some(decoded) = decode_send_gift(bytes.as_slice()) else {
@@ -1524,15 +1525,19 @@ pub fn parse_gift_config_json(json: &Value) -> Result<Vec<GiftConfigItem>, BiliE
         });
     }
     let data = &json["data"];
-    let list = data
-        .get("list")
-        .or_else(|| data.get("global_gift").and_then(|g| g.get("list")))
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-
-    let items = list
-        .iter()
+    // Preserve display order while allowing room-specific data to override the base entry.
+    let mut positions = BTreeMap::new();
+    let mut items = Vec::new();
+    let lists = [
+        &data["global_gift"]["list"],
+        &data["list"],
+        &data["gift_config"]["base_config"]["list"],
+        &data["gift_config"]["room_config"],
+    ];
+    let configs = lists
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
         .filter_map(|item| {
             let id = item
                 .get("id")
@@ -1562,8 +1567,15 @@ pub fn parse_gift_config_json(json: &Value) -> Result<Vec<GiftConfigItem>, BiliE
                 img_basic,
                 webp,
             })
-        })
-        .collect();
+        });
+    for config in configs {
+        if let Some(&index) = positions.get(&config.id) {
+            items[index] = config;
+        } else {
+            positions.insert(config.id, items.len());
+            items.push(config);
+        }
+    }
     Ok(items)
 }
 
@@ -2185,6 +2197,48 @@ mod tests {
             .unwrap()
             .extend([json!([]), json!([]), json!([]), json!(0)]);
         assert_eq!(level(&packet), None);
+    }
+
+    #[test]
+    fn gift_v2_animation_varint_from_capture() {
+        // Minimized capture, independent of the generated encoder. Item field 35
+        // contains 0x20 0x01 (gift_info field 4, varint 1).
+        let pb = "UiUIwZUCEgzlv4Pliqjml7bliLsYASiIJziIJ0IEZ29sZJoCAiAB";
+        let decoded = decode_send_gift(&BASE64_STANDARD.decode(pb).unwrap()).unwrap();
+        assert_eq!(
+            decoded.gift_items[0]
+                .gift_info
+                .as_ref()
+                .unwrap()
+                .frame_animation,
+            1
+        );
+        let packet = json!({"cmd":"SEND_GIFT_V2","data":{"pb":pb}});
+        let events = parse_bili_cmd_events("SEND_GIFT_V2", &packet, &test_ctx());
+        let BiliEvent::Gift(gift) = &events[0].event else {
+            panic!("expected gift")
+        };
+        assert_eq!(gift.gift_id, Some(35521));
+        assert_eq!(gift.gift_name, "心动时刻");
+        assert_eq!(gift.total_coin, 5000);
+        assert!(gift.is_paid());
+    }
+
+    #[test]
+    fn gift_config_merges_room_overrides_by_id() {
+        let cfg = json!({"code":0, "data":{"gift_config":{
+            "base_config":{"list":[{"id":1,"name":"base"},{"id":2,"name":"keep"}]},
+            "room_config":[{"id":1,"name":"override","price":5000},{"id":3,"name":"extra"}]
+        }}});
+        let items = parse_gift_config_json(&cfg).unwrap();
+        assert_eq!(
+            items.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+            ["override", "keep", "extra"]
+        );
+        assert_eq!(items[0].price, 5000);
+        let legacy =
+            json!({"code":0,"data":{"global_gift":{"list":[{"gift_id":4,"name":"legacy"}]}}});
+        assert_eq!(parse_gift_config_json(&legacy).unwrap()[0].id, 4);
     }
 
     #[test]

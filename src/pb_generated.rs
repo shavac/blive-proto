@@ -206,8 +206,9 @@ pub struct EventGiftInfo {
     pub webp: ::prost::alloc::string::String,
     #[prost(uint64, optional, tag = "3")]
     pub effect_id: ::core::option::Option<u64>,
-    #[prost(string, tag = "4")]
-    pub frame_animation: ::prost::alloc::string::String,
+    /// WebSocket captures encode field 4 as a varint, unlike the REST animation URL.
+    #[prost(uint64, tag = "4")]
+    pub frame_animation: u64,
     #[prost(string, tag = "5")]
     pub gif: ::prost::alloc::string::String,
     #[prost(string, tag = "6")]
