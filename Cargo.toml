@@ -19,8 +19,8 @@ default = ["commands", "normalizer", "auth", "http", "ws"]
 commands = []
 normalizer = ["commands", "dep:clru"]
 auth = ["dep:md5", "dep:url"]
-http = ["commands", "auth", "dep:reqwest"]
-ws = ["http", "dep:tungstenite", "dep:rustls", "dep:webpki-roots"]
+http = ["commands", "auth", "dep:reqwest", "dep:log"]
+ws = ["http", "dep:tungstenite", "dep:rustls", "dep:webpki-roots", "dep:tokio"]
 codegen = ["dep:prost-build", "dep:protoc-bin-vendored"]
 
 [dependencies]
@@ -28,7 +28,7 @@ base64 = "0.22"
 brotli-decompressor = "6.2"
 clru = { version = "0.6.3", optional = true }
 flate2 = "1.1.11"
-log = "0.4"
+log = { version = "0.4", optional = true }
 md5 = { version = "0.7", optional = true }
 prost = "0.13"
 reqwest = { version = "0.11.17", optional = true, default-features = false, features = [
@@ -41,6 +41,7 @@ rustls = { version = "0.21.12", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "1.0"
+tokio = { version = "1", optional = true, features = ["rt"] }
 tungstenite = { version = "0.20.1", optional = true }
 url = { version = "2.3.1", optional = true }
 webpki-roots = { version = "0.25.4", optional = true }

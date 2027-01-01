@@ -31,3 +31,35 @@ jobs:
 
       - name: Test
         run: cargo test
+
+  features:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Test minimal core and individual features
+        run: |
+          cargo test --no-default-features
+          for feature in commands normalizer auth http ws codegen; do
+            cargo test --no-default-features --features "$feature"
+          done
+      - name: Check combined features
+        run: |
+          cargo test --all-features
+          cargo clippy --all-targets --all-features -- -D warnings
+      - name: Compare generated Protobuf schema
+        run: |
+          cargo build --all-features --message-format=json > build.json
+          python3 - <<'PY'
+          import json, os, pathlib, shutil
+          with open("build.json") as lines:
+              schemas = [pathlib.Path(r["out_dir"]) / "bili.event.rs"
+                         for r in map(json.loads, lines) if r["reason"] == "build-script-executed"]
+          schema, = [path for path in schemas if path.is_file()]
+          shutil.copyfile(schema, pathlib.Path(os.environ["RUNNER_TEMP"]) / "schema.rs")
+          PY
+          rustfmt --edition 2024 "$RUNNER_TEMP/schema.rs"
+          diff -u src/pb_generated.rs "$RUNNER_TEMP/schema.rs"

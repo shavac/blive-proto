@@ -5,6 +5,18 @@ use thiserror::Error;
 /// Errors that can occur while decoding compressed or nested Bilibili binary frames.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum FrameError {
+    #[error("invalid frame length or truncated frame")]
+    InvalidFrame,
+    #[error("invalid command JSON")]
+    InvalidJson,
+    #[error("invalid authentication reply")]
+    InvalidAuthReply,
+    #[error("WebSocket authentication rejected (code {code})")]
+    AuthRejected { code: i64 },
+    #[error("frame count exceeded {limit}")]
+    FrameCountExceeded { limit: usize },
+    #[error("unsupported message version {0}")]
+    UnsupportedVersion(u16),
     #[error("decompressed payload exceeded safety limit of {limit} bytes")]
     DecompressLimitExceeded { limit: usize },
     #[error("nested frame recursion exceeded safety limit of {max_depth}")]

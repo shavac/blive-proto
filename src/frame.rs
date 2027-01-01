@@ -10,14 +10,18 @@ use flate2::read::ZlibDecoder;
 use serde_json::Value;
 use std::io::Read as _;
 
-/// Default maximum decompressed bytes per compressed frame (16 MiB).
+/// Default maximum decompressed bytes per decode call (16 MiB).
 pub const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 /// Default maximum nested frame recursion depth.
 pub const DEFAULT_MAX_RECURSION_DEPTH: usize = 8;
 
+/// Maximum number of frames across all layers of one decode call.
+pub const MAX_FRAMES_PER_DECODE: usize = 16_384;
+
 /// Safety bounds applied during binary frame decompression and recursive unpacking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameLimits {
+    /// Shared across sibling and nested compressed frames.
     pub max_decompressed_bytes: usize,
     pub max_recursion_depth: usize,
 }
@@ -47,7 +51,7 @@ pub enum Operation {
 pub struct FrameDecodeResult {
     pub auth_ack: bool,
     pub popularity: Option<u32>,
-    /// Non-fatal frame decode errors encountered (e.g. decompression limit or recursion limit).
+    /// Decode errors. Structural errors stop the batch and preserve earlier payloads.
     pub errors: Vec<FrameError>,
 }
 
@@ -91,14 +95,18 @@ pub fn get_msg_header(buf: &[u8]) -> MsgHead {
     }
 }
 
-fn read_bounded<R: std::io::Read>(reader: R, limit: usize) -> Result<Vec<u8>, FrameError> {
+fn read_bounded<R: std::io::Read>(
+    reader: R,
+    remaining: usize,
+    limit: usize,
+) -> Result<Vec<u8>, FrameError> {
     let mut out = Vec::new();
-    let cap = (limit as u64).saturating_add(1);
+    let cap = (remaining as u64).saturating_add(1);
     reader
         .take(cap)
         .read_to_end(&mut out)
         .map_err(|e| FrameError::DecompressFailed(e.to_string()))?;
-    if out.len() > limit {
+    if out.len() > remaining {
         return Err(FrameError::DecompressLimitExceeded { limit });
     }
     Ok(out)
@@ -106,82 +114,93 @@ fn read_bounded<R: std::io::Read>(reader: R, limit: usize) -> Result<Vec<u8>, Fr
 
 /// Decompress a Brotli-compressed (`ver == 3`) Bilibili frame body using pure-Rust `brotli-decompressor`.
 pub fn decompress_brotli(body: &[u8], limit: usize) -> Result<Vec<u8>, FrameError> {
-    read_bounded(BrotliDecompressor::new(body, 4096), limit)
+    read_bounded(BrotliDecompressor::new(body, 4096), limit, limit)
 }
 
 /// Decompress a Zlib-compressed (`ver == 2`) Bilibili frame body using pure-Rust `flate2`/`miniz_oxide`.
 pub fn decompress_zlib(body: &[u8], limit: usize) -> Result<Vec<u8>, FrameError> {
-    read_bounded(ZlibDecoder::new(body), limit)
+    read_bounded(ZlibDecoder::new(body), limit, limit)
+}
+
+#[derive(serde::Deserialize)]
+struct AuthReply {
+    code: i64,
+}
+
+struct DecodeBudget {
+    bytes: usize,
+    frames: usize,
 }
 
 fn decode_raw_frames_recursive(
-    buf: &[u8],
+    mut buf: &[u8],
     out_payloads: &mut Vec<Vec<u8>>,
     limits: FrameLimits,
     depth: usize,
+    budget: &mut DecodeBudget,
     result: &mut FrameDecodeResult,
-) {
-    if depth > limits.max_recursion_depth {
-        result.errors.push(FrameError::MaxRecursionDepthExceeded {
-            max_depth: limits.max_recursion_depth,
-        });
-        return;
-    }
-
-    let mut offset = 0usize;
-    while offset + 16 <= buf.len() {
-        let head = get_msg_header(&buf[offset..offset + 16]);
-        let pack_len = head.pack_len as usize;
-        let hdr_len = (head.raw_header_size as usize).max(16);
-        if pack_len < hdr_len || offset + pack_len > buf.len() {
-            break;
+) -> Result<(), FrameError> {
+    while !buf.is_empty() {
+        budget.frames = budget
+            .frames
+            .checked_sub(1)
+            .ok_or(FrameError::FrameCountExceeded {
+                limit: MAX_FRAMES_PER_DECODE,
+            })?;
+        let head = get_msg_header(buf.get(..16).ok_or(FrameError::InvalidFrame)?);
+        let hdr_len = usize::from(head.raw_header_size);
+        let len = head.pack_len as usize;
+        if hdr_len < 16 || len < hdr_len || len > buf.len() {
+            return Err(FrameError::InvalidFrame);
         }
-        let body = &buf[offset + hdr_len..offset + pack_len];
-
+        let body = &buf[hdr_len..len];
+        buf = &buf[len..];
         match head.operation {
-            8 => result.auth_ack = true,
-            3 if body.len() >= 4 => {
-                result.popularity = Some(u32::from_be_bytes([body[0], body[1], body[2], body[3]]));
+            8 => {
+                if !is_object(body) {
+                    return Err(FrameError::InvalidAuthReply);
+                }
+                let reply: AuthReply =
+                    serde_json::from_slice(body).map_err(|_| FrameError::InvalidAuthReply)?;
+                if reply.code != 0 {
+                    return Err(FrameError::AuthRejected { code: reply.code });
+                }
+                result.auth_ack = true;
+            }
+            3 => {
+                let bytes = body.first_chunk::<4>().ok_or(FrameError::InvalidFrame)?;
+                result.popularity = Some(u32::from_be_bytes(*bytes));
             }
             5 => match head.ver {
                 2 | 3 => {
-                    let decompressed = if head.ver == 3 {
-                        decompress_brotli(body, limits.max_decompressed_bytes)
-                    } else {
-                        decompress_zlib(body, limits.max_decompressed_bytes)
-                    };
-                    match decompressed {
-                        Ok(bytes) => {
-                            decode_raw_frames_recursive(
-                                &bytes,
-                                out_payloads,
-                                limits,
-                                depth + 1,
-                                result,
-                            );
-                        }
-                        Err(err) => {
-                            log::warn!(
-                                "Skipping Bilibili compressed frame (ver={}): {}",
-                                head.ver,
-                                err
-                            );
-                            result.errors.push(err);
-                        }
+                    if depth >= limits.max_recursion_depth {
+                        return Err(FrameError::MaxRecursionDepthExceeded {
+                            max_depth: limits.max_recursion_depth,
+                        });
                     }
+                    let limit = limits.max_decompressed_bytes;
+                    let bytes = if head.ver == 3 {
+                        read_bounded(BrotliDecompressor::new(body, 4096), budget.bytes, limit)?
+                    } else {
+                        read_bounded(ZlibDecoder::new(body), budget.bytes, limit)?
+                    };
+                    budget.bytes -= bytes.len();
+                    decode_raw_frames_recursive(
+                        &bytes,
+                        out_payloads,
+                        limits,
+                        depth + 1,
+                        budget,
+                        result,
+                    )?;
                 }
-                0 => {
-                    out_payloads.push(body.to_vec());
-                }
-                other => {
-                    log::debug!("Ignoring unknown Bilibili packet compression ver={}", other);
-                }
+                0 => out_payloads.push(body.to_vec()),
+                other => result.errors.push(FrameError::UnsupportedVersion(other)),
             },
             _ => {}
         }
-
-        offset += pack_len;
     }
+    Ok(())
 }
 
 /// Zero-`serde_json::Value` binary frame decoder that emits raw JSON payload byte buffers.
@@ -198,48 +217,41 @@ pub fn decode_bili_raw_frames_with_limits(
     limits: FrameLimits,
 ) -> FrameDecodeResult {
     let mut result = FrameDecodeResult::default();
-    decode_raw_frames_recursive(buf, out_payloads, limits, 0, &mut result);
+    let mut budget = DecodeBudget {
+        bytes: limits.max_decompressed_bytes,
+        frames: MAX_FRAMES_PER_DECODE,
+    };
+    if let Err(err) =
+        decode_raw_frames_recursive(buf, out_payloads, limits, 0, &mut budget, &mut result)
+    {
+        if matches!(
+            err,
+            FrameError::InvalidAuthReply | FrameError::AuthRejected { .. }
+        ) {
+            result.auth_ack = false;
+        }
+        result.errors.push(err);
+    }
     result
 }
 
-/// Lightweight, allocation-free `"cmd"` extractor for raw Bilibili JSON packet bytes.
-///
-/// Returns the unescaped `"cmd"` string slice without parsing the full JSON DOM tree,
-/// enabling callers to route or drop commands before paying `serde_json::Value` allocation cost.
+fn is_object(bytes: &[u8]) -> bool {
+    bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
+}
+
+/// Borrow the top-level command without building a JSON DOM.
+/// Escaped command values cannot be borrowed and return `None`.
 pub fn peek_cmd(raw_json: &[u8]) -> Option<&str> {
-    let s = std::str::from_utf8(raw_json).ok()?;
-    let bytes = s.as_bytes();
-    let needle = b"\"cmd\"";
-    let mut pos = 0;
-    while pos + needle.len() < bytes.len() {
-        let rel = s[pos..].find("\"cmd\"")?;
-        let after_key = pos + rel + needle.len();
-        let rest = &s[after_key..];
-        let trimmed = rest.trim_start();
-        if let Some(after_colon) = trimmed.strip_prefix(':') {
-            let after_ws = after_colon.trim_start();
-            if let Some(after_quote) = after_ws.strip_prefix('"') {
-                // Find closing unescaped quote
-                let mut escaped = false;
-                for (idx, b) in after_quote.bytes().enumerate() {
-                    if escaped {
-                        escaped = false;
-                        continue;
-                    }
-                    if b == b'\\' {
-                        escaped = true;
-                        continue;
-                    }
-                    if b == b'"' {
-                        return Some(&after_quote[..idx]);
-                    }
-                }
-                return None;
-            }
-        }
-        pos = after_key;
+    #[derive(serde::Deserialize)]
+    struct Command<'a> {
+        cmd: &'a str,
     }
-    None
+    if !is_object(raw_json) {
+        return None;
+    }
+    serde_json::from_slice::<Command<'_>>(raw_json)
+        .ok()
+        .map(|v| v.cmd)
 }
 
 /// Panic-free, bounded Bilibili binary WebSocket packet decoder supporting plain JSON (`ver == 0`),
@@ -255,10 +267,12 @@ pub fn decode_bili_frames_with_limits(
     limits: FrameLimits,
 ) -> FrameDecodeResult {
     let mut raw_payloads = Vec::new();
-    let result = decode_bili_raw_frames_with_limits(buf, &mut raw_payloads, limits);
+    let mut result = decode_bili_raw_frames_with_limits(buf, &mut raw_payloads, limits);
     for raw in raw_payloads {
         if let Ok(val) = serde_json::from_slice::<Value>(&raw) {
             out_jsons.push(val);
+        } else {
+            result.errors.push(FrameError::InvalidJson);
         }
     }
     result
@@ -370,6 +384,87 @@ mod tests {
         assert_eq!(
             res_deep.errors,
             vec![FrameError::MaxRecursionDepthExceeded { max_depth: 2 }]
+        );
+    }
+
+    #[test]
+    fn only_top_level_commands_are_routed() {
+        assert_eq!(
+            peek_cmd(br#"{"data":{"cmd":"INNER"},"cmd":"LIVE"}"#),
+            Some("LIVE")
+        );
+        assert_eq!(peek_cmd(br#"{"data":{"cmd":"INNER"}}"#), None);
+        assert_eq!(peek_cmd(br#"["LIVE"]"#), None);
+        assert_eq!(peek_cmd(br#"{"cmd":"LIVE","cmd":"OTHER"}"#), None);
+    }
+
+    #[test]
+    fn auth_requires_a_success_code() {
+        let decode = |body| {
+            decode_bili_raw_frames(&make_packet(body, Operation::AuthReply), &mut Vec::new())
+        };
+        assert!(decode(r#"{"code":0}"#).auth_ack);
+        let rejected = decode(r#"{"code":-101}"#);
+        assert!(!rejected.auth_ack);
+        assert_eq!(rejected.errors, [FrameError::AuthRejected { code: -101 }]);
+        for body in ["{}", "[0]", "broken", r#"{"code":"0"}"#] {
+            let malformed = decode(body);
+            assert!(!malformed.auth_ack);
+            assert_eq!(malformed.errors, [FrameError::InvalidAuthReply]);
+        }
+    }
+
+    #[test]
+    fn partial_batches_report_errors_and_keep_valid_payloads() {
+        let good = build_raw_frame(0, 5, b"{}");
+        let mut out = Vec::new();
+        let bytes = [
+            good.clone(),
+            build_raw_frame(0, 5, b"{"),
+            good[..12].to_vec(),
+        ]
+        .concat();
+        let result = decode_bili_frames(&bytes, &mut out);
+        assert_eq!(out, [serde_json::json!({})]);
+        assert!(result.errors.contains(&FrameError::InvalidFrame));
+        assert!(result.errors.contains(&FrameError::InvalidJson));
+        assert_eq!(
+            decode_bili_frames(&good[..17], &mut out).errors,
+            [FrameError::InvalidFrame]
+        );
+    }
+
+    #[test]
+    fn siblings_and_nested_frames_share_one_budget() {
+        let inner = build_raw_frame(0, 5, b"{}");
+        let compressed = build_raw_frame(2, 5, &zlib_compress(&inner));
+        let nested = build_raw_frame(2, 5, &zlib_compress(&compressed));
+        for (bytes, total) in [
+            (compressed.repeat(2), inner.len() * 2),
+            (nested, inner.len() + compressed.len()),
+        ] {
+            let decode = |max_decompressed_bytes| {
+                decode_bili_raw_frames_with_limits(
+                    &bytes,
+                    &mut Vec::new(),
+                    FrameLimits {
+                        max_decompressed_bytes,
+                        ..Default::default()
+                    },
+                )
+            };
+            assert!(decode(total).errors.is_empty());
+            assert_eq!(
+                decode(total - 1).errors,
+                [FrameError::DecompressLimitExceeded { limit: total - 1 }]
+            );
+        }
+        let many = build_raw_frame(1, 3, &[0; 4]).repeat(MAX_FRAMES_PER_DECODE + 1);
+        assert_eq!(
+            decode_bili_raw_frames(&many, &mut Vec::new()).errors,
+            [FrameError::FrameCountExceeded {
+                limit: MAX_FRAMES_PER_DECODE
+            }]
         );
     }
 }

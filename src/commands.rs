@@ -459,6 +459,7 @@ fn apply_dm_pb(
     timestamp_ms: &mut u64,
     dm: &EventDm,
     has_explicit_guard: bool,
+    ctx: &RoomContext<'_>,
 ) {
     if dm_ev.content.is_empty() && !dm.content.is_empty() {
         dm_ev.content = dm.content.clone();
@@ -511,7 +512,12 @@ fn apply_dm_pb(
             && dm_ev.user.guard_level.is_none()
             && let Some(g) = user.guard.as_ref()
         {
-            dm_ev.user.guard_level = GuardLevel::from_u64(u64::from(g.level));
+            dm_ev.user.guard_level = resolve_room_guard(
+                None,
+                GuardLevel::from_u64(u64::from(g.level)),
+                dm_ev.user.medal.as_ref(),
+                ctx,
+            );
         }
     }
     if dm_ev.emots.is_empty() && !dm.emoticons.is_empty() {
@@ -1253,7 +1259,7 @@ fn parse_single_bili_cmd_json(
             }
 
             if let Some(dm) = dm_pb.as_ref() {
-                apply_dm_pb(&mut dm_ev, &mut timestamp_ms, dm, has_explicit_guard);
+                apply_dm_pb(&mut dm_ev, &mut timestamp_ms, dm, has_explicit_guard, ctx);
             }
 
             BiliEvent::Danmu(dm_ev)
@@ -1956,8 +1962,11 @@ impl EventNormalizer {
         self.seq
     }
 
+    /// Start a new session. Keep the existing normalizer unchanged on a transient reconnect.
     pub fn reset_session(&mut self) {
         self.seq = 0;
+        self.avatar_cache.clear();
+        self.guard_payflow_cache.clear();
     }
 
     pub fn next_seq(&mut self) -> u64 {
@@ -2146,6 +2155,36 @@ mod tests {
             }
             other => panic!("unexpected event: {:?}", other),
         }
+    }
+
+    #[test]
+    fn danmu_guard_fallback_respects_room_and_explicit_zero() {
+        let dm = EventDm {
+            user: Some(EventDmUser {
+                guard: Some(EventGuard {
+                    level: 3,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut packet = json!({"info":[[], "hi", [42,"Alice"], [2,"fan","other",888]],
+            "dm_v2": BASE64_STANDARD.encode(dm.encode_to_vec())});
+        let level = |packet: &Value| {
+            parse_bili_cmd_events("DANMU_MSG", packet, &test_ctx())[0]
+                .user()
+                .unwrap()
+                .guard_level
+        };
+        assert_eq!(level(&packet), None);
+        packet["info"][3][3] = json!(test_ctx().room_id);
+        assert_eq!(level(&packet), Some(GuardLevel::Captain));
+        packet["info"]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!([]), json!([]), json!([]), json!(0)]);
+        assert_eq!(level(&packet), None);
     }
 
     #[test]
@@ -2347,6 +2386,11 @@ mod tests {
             norm.process_payload("USER_TOAST_MSG", &toast, &ctx)
                 .is_empty()
         );
+
+        norm.reset_session();
+        let replay = norm.process_payload("USER_TOAST_MSG", &toast, &ctx);
+        assert_eq!(replay[0].seq, 1);
+        assert_eq!(replay[0].user().unwrap().face, None);
 
         // COMBO_SEND gets seq = 0
         let combo = json!({

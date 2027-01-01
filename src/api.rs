@@ -139,12 +139,7 @@ impl BiliApiClient {
             return Ok(cached);
         }
         let json = self.fetch_nav_json(cookie).await?;
-        let keys = parse_wbi_keys_from_nav_json(&json).ok_or_else(|| BiliError::Json {
-            context: "nav wbi_img",
-            message: "missing or invalid wbi_img keys".to_string(),
-        })?;
-        self.store_wbi_keys(keys.clone());
-        Ok(keys)
+        self.resolve_nav_keys(&json)
     }
 
     /// Fetch authenticated `uid` (0 if unauthenticated) and fresh/cached [`WbiKeys`]
@@ -166,14 +161,18 @@ impl BiliApiClient {
         } else {
             0
         };
-        let keys = parse_wbi_keys_from_nav_json(&json)
-            .or_else(|| self.cached_wbi_keys())
-            .ok_or_else(|| BiliError::Json {
-                context: "nav wbi_img",
-                message: "missing or invalid wbi_img keys".to_string(),
-            })?;
-        self.store_wbi_keys(keys.clone());
-        Ok((uid, keys))
+        Ok((uid, self.resolve_nav_keys(&json)?))
+    }
+
+    fn resolve_nav_keys(&self, json: &Value) -> Result<WbiKeys, BiliError> {
+        if let Some(keys) = parse_wbi_keys_from_nav_json(json) {
+            self.store_wbi_keys(keys.clone());
+            return Ok(keys);
+        }
+        self.cached_wbi_keys().ok_or_else(|| BiliError::Json {
+            context: "nav wbi_img",
+            message: "missing or invalid wbi_img keys".to_string(),
+        })
     }
 
     /// Fetch danmaku WebSocket token and server `host_list` using WBI-signed `getDanmuInfo`.
@@ -664,5 +663,31 @@ impl BiliApiClient {
                 Vec::new()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_does_not_renew_wbi_ttl() {
+        let api = BiliApiClient::new();
+        let keys = WbiKeys {
+            img_key: "a".repeat(32),
+            sub_key: "b".repeat(32),
+        };
+        let original = Instant::now() - Duration::from_secs(1);
+        *api.wbi_cache.write().unwrap() = Some((keys.clone(), original));
+        assert_eq!(api.resolve_nav_keys(&Value::Null).unwrap(), keys);
+        assert_eq!(api.wbi_cache.read().unwrap().as_ref().unwrap().1, original);
+        assert!(
+            api.resolve_nav_keys(&serde_json::json!({"data":{"wbi_img":{
+                "img_url":format!("https://example.org/{}.png",keys.img_key),
+                "sub_url":format!("https://example.org/{}.png",keys.sub_key)
+            }}}))
+            .is_ok()
+        );
+        assert!(api.wbi_cache.read().unwrap().as_ref().unwrap().1 > original);
     }
 }
